@@ -10,7 +10,7 @@ upgrades. Don't start another app before the user asks for it and it is recorded
 ## Current state
 
 - Shared docs and AI conversation rules are in place.
-- The folder is a local Git repository with no remote ([rules](decisions/2026-12-30-git-repository.md)).
+- The folder is a Git repository on `main`, pushed to <https://github.com/moof44/blood-project> ([rules](decisions/2026-12-30-git-remote.md)).
 - Sticky notes is built in `Projects/sticky-notes` (working name "StickyPad"), with text styles, reminders,
   optional start with Windows, copy and hide for logins, and hourly backups. Its unit and live tests pass on
   the user's PC. The user keeps real client logins in it, so test only with invented data in another folder.

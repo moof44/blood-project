@@ -1,6 +1,6 @@
 # The project is a Git repository
 
-- **Status:** accepted
+- **Status:** replaced by [2026-12-30-git-remote.md](2026-12-30-git-remote.md)
 - **Decided by:** the user, 2026-12-30
 
 **Decision:** The whole folder is one Git repository, on branch `main`. It exists only on the user's PC;
