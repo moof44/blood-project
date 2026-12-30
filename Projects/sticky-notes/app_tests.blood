@@ -169,3 +169,31 @@ test "styles from the keyboard are saved with the note" {
     send(mut s, .Open(1))
     assert s.panes[0].ed.styles[2] == BOLD
 }
+
+test "starting with Windows is off until asked and never overrides Windows" {
+    let s = with_note("a")
+    s.jobs = []
+    assert s.startup is .Off
+    send(mut s, .ToggleStartup)
+    s.startup = .On
+    send(mut s, .ToggleStartup)
+    assert s.jobs == [.Startup(true), .Startup(false)]
+    s.startup = .Blocked
+    send(mut s, .ToggleStartup)
+    assert s.jobs.len() == 2 && s.status.contains("Settings")
+}
+
+test "at sign-in it shows only what was open or is waiting" {
+    let s = with_note("a")
+    assert s.start_quietly() && !s.list_open
+    let closed = Library {}
+    let _ = closed.add(1, 0)
+    closed.notes[0].text = "x"
+    closed.notes[0].open = false
+    let t = State.start(closed.clone(), 5)
+    assert t.list_open && !t.start_quietly() && !t.list_open
+    closed.notes[0].remind_s = 3
+    let u = State.start(move closed, 5)
+    // Missed while the PC was off: it keeps running and rings.
+    assert u.start_quietly() && u.ring_due() == [1]
+}

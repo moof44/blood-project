@@ -14,6 +14,8 @@ pub enum Job {
     Export
     /// Set a reminder at this time on the user's clock.
     Remind { id: u64, local_s: i64 }
+    /// Add or remove this program from what Windows starts at sign-in.
+    Startup(bool)
 }
 
 /// The strip shown above a note's toolbar.
@@ -54,6 +56,7 @@ pub enum Msg {
     ShowTrash(bool)
     Changed { win: Win, w: f32, h: f32, focused: bool }
     Export
+    ToggleStartup
     Tick
     Quit
 }
@@ -90,6 +93,8 @@ pub struct State {
     pub now_s: i64 = 0
     /// The same moment on the user's clock.
     pub local_s: i64 = 0
+    /// Whether Windows starts the app at sign-in; read from Windows, never saved with the notes.
+    pub startup: Startup = .Off
     pub jobs: Vec<Job> = []
 }
 
@@ -150,6 +155,13 @@ pub fn State.start(move lib: Library, now_s: i64) -> State {
     for id in ids { s.show(id) }
     if ids.is_empty() { s.list_open = true }
     s
+}
+
+/// At sign-in, show only notes that were open: no list and no new note.
+/// Returns false when there is nothing to show or wait for.
+pub fn State.start_quietly(mut s: State) -> bool {
+    s.list_open = false
+    !s.panes.is_empty() || s.waiting() > 0
 }
 
 priv fn State.new_note(mut s: State) {
@@ -323,6 +335,14 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Export => s.jobs.push(.Export)
+        .ToggleStartup => {
+            match s.startup {
+                .Off => s.jobs.push(.Startup(true))
+                .On => s.jobs.push(.Startup(false))
+                // The user chose this in Windows, so only they should undo it there.
+                .Blocked => s.status = "Windows has this turned off. Turn it on in Settings > Apps > Startup."
+            }
+        }
         .Tick => {}
         .Quit => cmds.quit()
     }

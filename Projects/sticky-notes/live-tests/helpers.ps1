@@ -38,6 +38,8 @@ public static class W {
 [void][W]::SetProcessDPIAware()
 $A=[Windows.Automation.AutomationElement]
 $env:STICKYPAD_DIR="$Work\data"
+# A key only the tests use, so the real startup list is never touched.
+$env:STICKYPAD_RUN_KEY="Software\StickyPadTest-$PID"
 $script:fails=0
 function Check($n,$ok){ if($ok){"ok   $n"}else{$script:fails++;"FAIL $n"} }
 function Launch { $p=Start-Process $Exe -PassThru; $null=$p.Handle; $script:started+=$p; for($i=0;$i -lt 40 -and !$p.HasExited -and [W]::Of($p.Id).Count -eq 0;$i++){Start-Sleep -Milliseconds 200}; Start-Sleep -Milliseconds 700; $p }

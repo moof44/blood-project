@@ -21,9 +21,10 @@ Our own version of Windows Sticky Notes, written in Blood. "StickyPad" is a work
 | Bold, italic, underline, strikethrough | Reminders: the note opens by itself and stays on top until answered |
 | Bullets, headings, undo and redo | Trash with restore; deleting forever takes two clicks |
 | Saves by itself | Backup, and recovery from a damaged file |
+| | Optional start with Windows, off by default |
 | | No account; notes stay in one readable file; Markdown export |
 
-**Not included:** pictures, sync, repeating reminders, start with Windows.
+**Not included:** pictures, sync, repeating reminders.
 
 ## Reminders
 
@@ -31,8 +32,11 @@ Click the bell. Times it understands: `16:30`, `4pm`, `20 min`, `2 hours`, `tomo
 `2027-01-05 7:30`. A day without a time means 9:00.
 
 Reminders need the app running. While one is waiting, the app stays on after you close its windows, with
-a yellow icon near the clock; click it or start the app again to see your notes. After Quit or a PC
-restart, a missed reminder shows the next time you start the app.
+a yellow icon near the clock; click it or start the app again to see your notes. After Quit, a missed
+reminder shows the next time the app starts.
+
+To keep reminders working after a PC restart, tick **Start with Windows** at the bottom of the notes
+list. If you move `StickyPad.exe`, tick it again.
 
 ## Shortcuts
 
@@ -66,6 +70,7 @@ written since then. A damaged file is renamed, never overwritten.
 | `app.blood` | App state and what each message does |
 | `view.blood` | How windows look; keys and clicks |
 | `tray.blood` | Icon near the clock and Windows notifications |
+| `startup.blood` | The "Start with Windows" option |
 | `main.blood` | Start-up, single running copy, clipboard, window positions, reminders |
 
-All but `main.blood` and `tray.blood` can be tested without real files or windows, so keep logic out of it.
+All but `main.blood`, `tray.blood` and `startup.blood` can be tested without real files or windows, so keep logic out of it.

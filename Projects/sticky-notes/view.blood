@@ -586,6 +586,7 @@ priv fn draw_list(s: State, mut v: ui.View<Msg>) {
             v.text("status", s.status, ss)
             v.describe_live_polite()
         }
+        startup_box(s.startup, mut v)
         v.row("foot", ui.Box { h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
             let quiet = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
             ui.kit.button(mut v, "trash", if s.show_trash { "Back to notes" } else { "Trash" }, quiet, .Light, .ShowTrash(!s.show_trash))
@@ -595,6 +596,27 @@ priv fn draw_list(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
+}
+
+/// The "Start with Windows" checkbox.
+priv fn startup_box(now: Startup, mut v: ui.View<Msg>) {
+    let on = now is .On
+    let blue = rgb(0x005FB8)
+    let bs = v.style(ui.Style {
+        bg: .Some(if on { blue } else { rgb(0xFFFFFF) }), radius: 3.0, border_w: 1.5
+        border: .Some(if on { blue } else { rgb(0x767676) })
+    })
+    let ts = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x1F1F1F)) })
+    v.row("startup", ui.Box { h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(.ToggleStartup)
+        v.stack("box", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: bs }) { mut v =>
+            if on { v.system_symbol("mark", "checkmark", 16.0, 11.0, ui.FACE_BOLD, ui.IconTint.Color { color: rgb(0xFFFFFF) }) }
+        }
+        v.text("label", if now is .Blocked { "Start with Windows (turned off in Windows Settings)" }
+            else { "Start with Windows, so reminders survive a restart" }, ts)
+    }
+    v.describe_label("Start with Windows")
+    v.describe(if on { ui.CHECKED } else { 0 }, "")
 }
 
 priv fn card(n: Note, s: State, mut v: ui.View<Msg>) {
