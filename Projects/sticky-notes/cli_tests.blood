@@ -1,0 +1,67 @@
+namespace sticky_notes
+
+priv fn ai_state() -> State {
+    let lib = Library {}
+    let _ = lib.add(100, 0)
+    lib.notes[0].text = "Client login #work\nUsername: ana\nPassword: secret123"
+    let s = State.start(move lib, 1000)
+    s.local_s = 20817 * 86400 + 15 * 3600
+    s
+}
+
+test "parse_ai_args handles add, edit, list, get, trash, startup" {
+    let p = parse_ai_args(["ai", "add", "--text", "Buy milk #home", "--remind", "16:30", "--color", "blue", "--on-top"])
+    assert p.error.is_empty() && p.req.op == "add" && p.req.text == "Buy milk #home"
+    assert p.req.remind == "16:30" && p.req.color == 4 && p.req.on_top
+
+    let bad = parse_ai_args(["ai", "get"])
+    assert !bad.error.is_empty()
+
+    let st = parse_ai_args(["ai", "startup", "on"])
+    assert st.error.is_empty() && st.req.op == "startup" && st.req.startup == "on"
+}
+
+test "ai list and get always mask passwords" {
+    let s = ai_state()
+    let (res, changed) = apply_ai(AiRequest { op: "list", query: "#work" }, mut s, 0, 0)
+    assert res.ok && !changed && res.notes.len() == 1
+    assert !res.notes[0].preview.contains("secret123") && res.notes[0].preview.contains(DOTS)
+
+    let (got, _) = apply_ai(AiRequest { op: "get", id: 1 }, mut s, 0, 0)
+    assert got.ok
+    let .Some(n) = got.note else { assert false; return }
+    assert !n.text.contains("secret123") && n.text.contains(DOTS) && n.text.contains("Username: ana")
+
+    // Searching by a password value finds nothing.
+    let (miss, _) = apply_ai(AiRequest { op: "list", query: "secret123" }, mut s, 0, 0)
+    assert miss.ok && miss.notes.is_empty()
+}
+
+test "ai add and edit create notes, set reminders, and sync open panes" {
+    let s = ai_state()
+    let local_rem = s.local_s + 3600
+    let utc_rem = s.now_s + 3600
+    let (added, ch1) = apply_ai(
+        AiRequest { op: "add", text: "Pay bills #finance", has_text: true, remind: "in 1 hour", color: 2, has_color: true },
+        mut s, local_rem, utc_rem
+    )
+    assert added.ok && ch1
+    let .Some(n) = added.note else { assert false; return }
+    assert n.id == 2 && n.title == "Pay bills #finance" && n.remind_s == utc_rem && !n.remind_at.is_empty()
+    assert s.pane(2) is .Some(_)
+
+    // Append keeps existing text and refreshes the open pane editor.
+    let (edited, ch2) = apply_ai(AiRequest { op: "edit", id: 2, append: "[ ] Electricity", clear_remind: true }, mut s, 0, 0)
+    assert edited.ok && ch2
+    assert s.lib.notes[1].text == "Pay bills #finance\n[ ] Electricity" && s.lib.notes[1].remind_s == 0
+    let .Some(p) = s.pane(2) else { assert false; return }
+    assert s.panes[p].ed.text == "Pay bills #finance\n[ ] Electricity"
+}
+
+test "ai trash and restore work without purging written notes" {
+    let s = ai_state()
+    let (tr, ch1) = apply_ai(AiRequest { op: "trash", id: 1 }, mut s, 0, 0)
+    assert tr.ok && ch1 && s.lib.notes[0].trashed && s.panes.is_empty()
+    let (re, ch2) = apply_ai(AiRequest { op: "restore", id: 1 }, mut s, 0, 0)
+    assert re.ok && ch2 && !s.lib.notes[0].trashed
+}

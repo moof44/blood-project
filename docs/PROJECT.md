@@ -12,8 +12,11 @@ upgrades. Don't start another app before the user asks for it and it is recorded
 - Shared docs and AI conversation rules are in place.
 - The folder is a Git repository on `main`, pushed to <https://github.com/moof44/blood-project> ([rules](decisions/2026-12-30-git-remote.md)).
 - Sticky notes is built in `Projects/sticky-notes` (working name "StickyPad"), with text styles, reminders,
-  optional start with Windows, copy and hide for logins, and hourly backups. Its unit and live tests pass on
-  the user's PC. The user keeps real client logins in it, so test only with invented data in another folder.
+  start with Windows (showing open notes or the notes list right away), copy and hide for logins, hourly
+  backups, and an AI CLI/live inbox (`StickyPad.exe ai ...`) with a workspace skill
+  (`.agents/skills/stickypad/SKILL.md`) that mirrors reminders to Google Calendar when the Google Calendar
+  plugin is connected. Its unit and live tests pass on the user's PC. The user keeps real client logins in
+  it, so test only with invented data in another folder.
 - Blood **v0.0.27** is installed and works on the user's PC (details below).
 
 ## Layout

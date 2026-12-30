@@ -1,6 +1,6 @@
 # Sticky notes: start with Windows
 
-- **Status:** accepted
+- **Status:** replaced by [2026-12-30-sticky-notes-ai-and-startup.md](2026-12-30-sticky-notes-ai-and-startup.md)
 - **Decided by:** the user (add it, off by default); claude-7c2e (how)
 
 **Decision:** A checkbox in the notes list adds `StickyPad.exe --startup` to the user's own startup list

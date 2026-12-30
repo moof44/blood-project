@@ -1,0 +1,330 @@
+/// AI command-line interface and request execution. Pure logic: no files or windows.
+namespace sticky_notes
+
+/// A structured command sent by `StickyPad.exe ai ...` (either applied directly or via `inbox/`).
+@derive(std.Json, Eq)
+pub struct AiRequest {
+    pub op: str = ""
+    pub id: u64 = 0
+    pub query: str = ""
+    pub trash: bool = false
+    pub text: str = ""
+    pub has_text: bool = false
+    pub append: str = ""
+    pub remind: str = ""
+    pub clear_remind: bool = false
+    pub color: u64 = 0
+    pub has_color: bool = false
+    pub on_top: bool = false
+    pub has_on_top: bool = false
+    pub open: bool = true
+    pub has_open: bool = false
+    pub startup: str = ""
+}
+
+/// Safe, password-masked view of a note returned to AI tools.
+@derive(std.Json, Eq)
+pub struct AiNote {
+    pub id: u64 = 0
+    pub title: str = ""
+    pub preview: str = ""
+    pub text: str = ""
+    pub tags: Vec<str> = []
+    pub color: u64 = 0
+    pub open: bool = false
+    pub on_top: bool = false
+    pub trashed: bool = false
+    pub edited_s: i64 = 0
+    pub remind_s: i64 = 0
+    pub remind_at: str = ""
+    pub ringing: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct AiResponse {
+    pub ok: bool = true
+    pub error: str = ""
+    pub note: Option<AiNote> = .None
+    pub notes: Vec<AiNote> = []
+    pub startup: str = ""
+}
+
+pub struct ParsedCli {
+    pub req: AiRequest
+    pub text_file: str = ""
+    pub out_file: str = ""
+    pub error: str = ""
+}
+
+/// Formats a local-clock timestamp as `YYYY-MM-DD HH:MM`, or empty when unset.
+pub fn format_remind_at(remind_s: i64, remind_local_s: i64) -> str {
+    if remind_s <= 0 || remind_local_s <= 0 { return "" }
+    let t = std.time.utc(std.time.Timestamp { ns: remind_local_s * 1_000_000_000 })
+    let clock = std.time.format_time(t.time)
+    "${std.time.format_date(t.date)} ${clock[0..5]}"
+}
+
+/// Builds a masked `AiNote`. Password values are always replaced with dots.
+pub fn ai_note_of(n: Note, full_text: bool) -> AiNote {
+    let safe = masked(n.text)
+    let tags: Vec<str> = []
+    collect_tags(safe, mut tags)
+    tags.sort()
+    AiNote {
+        id: n.id
+        title: title_of(n.text)
+        preview: preview_of(n.text)
+        text: if full_text { safe } else { "" }
+        tags: move tags
+        color: n.color
+        open: n.open
+        on_top: n.on_top
+        trashed: n.trashed
+        edited_s: n.edited_s
+        remind_s: n.remind_s
+        remind_at: format_remind_at(n.remind_s, n.remind_local_s)
+        ringing: n.ringing
+    }
+}
+
+priv fn parse_flag_bool(val: str) -> Option<bool> {
+    match std.text.ascii_lower_str(val) {
+        "true" | "1" | "yes" | "on" => .Some(true)
+        "false" | "0" | "no" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn parse_id(val: str) -> Option<u64> {
+    let n = try { std.num.parse_u64(val)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if n > 0 { .Some(n) } else { .None }
+}
+
+priv fn parse_color(val: str) -> Option<u64> {
+    match std.text.ascii_lower_str(val) {
+        "yellow" | "0" => .Some(0)
+        "green" | "1" => .Some(1)
+        "pink" | "2" => .Some(2)
+        "purple" | "3" => .Some(3)
+        "blue" | "4" => .Some(4)
+        "grey" | "gray" | "5" => .Some(5)
+        "charcoal" | "dark" | "6" => .Some(6)
+        _ => .None
+    }
+}
+
+/// Parses `std.os.args()` when `args[0] == "ai"` (Blood omits the program name from `args`).
+pub fn parse_ai_args(args: Vec<str>) -> ParsedCli {
+    let out = ParsedCli { req: AiRequest {} }
+    if args.len() < 2 {
+        out.error = "Usage: StickyPad.exe ai <list|get|add|edit|trash|restore|startup> [options]"
+        return out
+    }
+    let op = std.text.ascii_lower_str(args[1])
+    out.req.op = op.clone()
+    let i: u64 = 2
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--query" || a == "-q" {
+            if i + 1 >= args.len() { out.error = "Missing value for --query"; return out }
+            out.req.query = args[i + 1].clone()
+            i += 2
+        } else if a == "--trash" {
+            out.req.trash = true
+            i += 1
+        } else if a == "--id" {
+            if i + 1 >= args.len() { out.error = "Missing value for --id"; return out }
+            let .Some(id) = parse_id(args[i + 1]) else { out.error = "Invalid --id: ${args[i + 1]}"; return out }
+            out.req.id = id
+            i += 2
+        } else if a == "--text" || a == "-t" {
+            if i + 1 >= args.len() { out.error = "Missing value for --text"; return out }
+            out.req.text = args[i + 1].clone()
+            out.req.has_text = true
+            i += 2
+        } else if a == "--text-file" {
+            if i + 1 >= args.len() { out.error = "Missing value for --text-file"; return out }
+            out.text_file = args[i + 1].clone()
+            out.req.has_text = true
+            i += 2
+        } else if a == "--append" {
+            if i + 1 >= args.len() { out.error = "Missing value for --append"; return out }
+            out.req.append = args[i + 1].clone()
+            i += 2
+        } else if a == "--remind" || a == "-r" {
+            if i + 1 >= args.len() { out.error = "Missing value for --remind"; return out }
+            out.req.remind = args[i + 1].clone()
+            i += 2
+        } else if a == "--clear-remind" {
+            out.req.clear_remind = true
+            i += 1
+        } else if a == "--color" {
+            if i + 1 >= args.len() { out.error = "Missing value for --color"; return out }
+            let .Some(c) = parse_color(args[i + 1]) else { out.error = "Invalid --color: ${args[i + 1]}"; return out }
+            out.req.color = c
+            out.req.has_color = true
+            i += 2
+        } else if a == "--on-top" {
+            if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                if parse_flag_bool(args[i + 1]) is .Some(b) {
+                    out.req.on_top = b
+                    out.req.has_on_top = true
+                    i += 2
+                    continue
+                }
+            }
+            out.req.on_top = true
+            out.req.has_on_top = true
+            i += 1
+        } else if a == "--open" {
+            out.req.open = true
+            out.req.has_open = true
+            i += 1
+        } else if a == "--closed" {
+            out.req.open = false
+            out.req.has_open = true
+            i += 1
+        } else if a == "--out" {
+            if i + 1 >= args.len() { out.error = "Missing value for --out"; return out }
+            out.out_file = args[i + 1].clone()
+            i += 2
+        } else if op == "startup" && out.req.startup.is_empty() && !a.starts_with("-") {
+            out.req.startup = std.text.ascii_lower_str(args[i].clone())
+            i += 1
+        } else {
+            out.error = "Unknown option: $a"
+            return out
+        }
+    }
+    match op {
+        "list" => {}
+        "get" | "trash" | "restore" => {
+            if out.req.id == 0 { out.error = "Command '$op' requires --id <n>" }
+        }
+        "add" => {
+            if !out.req.has_text { out.error = "Command 'add' requires --text or --text-file" }
+        }
+        "edit" => {
+            if out.req.id == 0 { out.error = "Command 'edit' requires --id <n>" }
+        }
+        "startup" => {
+            if out.req.startup.is_empty() { out.req.startup = "status" }
+            if !(out.req.startup == "on" || out.req.startup == "off" || out.req.startup == "status") {
+                out.error = "Startup mode must be 'on', 'off' or 'status'"
+            }
+        }
+        _ => { out.error = "Unknown command: $op" }
+    }
+    out
+}
+
+pub fn startup_label(st: Startup) -> str {
+    match st { .On => "on", .Off => "off", .Blocked => "blocked" }
+}
+
+/// Applies an `AiRequest` directly to `State`.
+/// `remind_utc_s` is the pre-converted UTC timestamp when `req.remind` is non-empty and valid
+/// (or 0 if none). Returns the JSON-serialisable response and whether `s.lib` changed.
+pub fn apply_ai(req: AiRequest, mut s: State, remind_local_s: i64, remind_utc_s: i64) -> (AiResponse, bool) {
+    match req.op {
+        "list" => {
+            let items: Vec<AiNote> = []
+            for ix in s.lib.listed(req.query, req.trash) {
+                items.push(ai_note_of(s.lib.notes[ix], false))
+            }
+            (AiResponse { ok: true, notes: move items }, false)
+        }
+        "get" => {
+            let .Some(i) = s.lib.index(req.id) else {
+                return (AiResponse { ok: false, error: "Note ${req.id} not found" }, false)
+            }
+            (AiResponse { ok: true, note: .Some(ai_note_of(s.lib.notes[i], true)) }, false)
+        }
+        "add" => {
+            if !req.remind.is_empty() && remind_utc_s <= 0 {
+                return (AiResponse { ok: false, error: "Could not understand reminder time (or it is in the past): ${req.remind}" }, false)
+            }
+            let color = if req.has_color { req.color % COLOR_COUNT } else { 0 }
+            let id = s.lib.add(s.now_s, color)
+            let .Some(i) = s.lib.index(id) else {
+                return (AiResponse { ok: false, error: "Could not create note" }, false)
+            }
+            s.lib.notes[i].text = req.text.clone()
+            s.lib.notes[i].edited_s = s.now_s
+            s.lib.notes[i].on_top = if req.has_on_top { req.on_top } else { false }
+            s.lib.notes[i].open = if req.has_open { req.open } else { true }
+            if remind_utc_s > 0 {
+                s.lib.notes[i].remind_s = remind_utc_s
+                s.lib.notes[i].remind_local_s = remind_local_s
+                s.lib.notes[i].ringing = false
+            }
+            if s.lib.notes[i].open { s.show(id) }
+            s.dirty = true
+            (AiResponse { ok: true, note: .Some(ai_note_of(s.lib.notes[i], true)) }, true)
+        }
+        "edit" => {
+            let .Some(i) = s.lib.index(req.id) else {
+                return (AiResponse { ok: false, error: "Note ${req.id} not found" }, false)
+            }
+            if !req.remind.is_empty() && remind_utc_s <= 0 {
+                return (AiResponse { ok: false, error: "Could not understand reminder time (or it is in the past): ${req.remind}" }, false)
+            }
+            if req.has_text {
+                s.lib.notes[i].text = req.text.clone()
+                s.lib.notes[i].styles = []
+                s.lib.notes[i].edited_s = s.now_s
+            }
+            if !req.append.is_empty() {
+                if !s.lib.notes[i].text.is_empty() && !s.lib.notes[i].text.ends_with("\n") {
+                    s.lib.notes[i].text.push("\n")
+                }
+                s.lib.notes[i].text.push(req.append)
+                s.lib.notes[i].edited_s = s.now_s
+            }
+            if req.has_color { s.lib.notes[i].color = req.color % COLOR_COUNT }
+            if req.has_on_top { s.lib.notes[i].on_top = req.on_top }
+            if req.clear_remind {
+                s.lib.notes[i].remind_s = 0
+                s.lib.notes[i].remind_local_s = 0
+                s.lib.notes[i].ringing = false
+            } else if remind_utc_s > 0 {
+                s.lib.notes[i].remind_s = remind_utc_s
+                s.lib.notes[i].remind_local_s = remind_local_s
+                s.lib.notes[i].ringing = false
+            }
+            s.sync_pane(req.id)
+            if req.has_open {
+                if req.open && !s.lib.notes[i].trashed { s.show(req.id) }
+                else if !req.open { s.lib.notes[i].open = false; s.drop_pane(req.id) }
+            }
+            s.dirty = true
+            (AiResponse { ok: true, note: .Some(ai_note_of(s.lib.notes[i], true)) }, true)
+        }
+        "trash" => {
+            let .Some(_) = s.lib.index(req.id) else {
+                return (AiResponse { ok: false, error: "Note ${req.id} not found" }, false)
+            }
+            s.drop_pane(req.id)
+            s.lib.trash(req.id)
+            s.dirty = true
+            let out_note: Option<AiNote> = match s.lib.index(req.id) {
+                .Some(i) => .Some(ai_note_of(s.lib.notes[i], false))
+                .None => .None
+            }
+            (AiResponse { ok: true, note: out_note }, true)
+        }
+        "restore" => {
+            let .Some(_) = s.lib.index(req.id) else {
+                return (AiResponse { ok: false, error: "Note ${req.id} not found" }, false)
+            }
+            s.lib.restore(req.id)
+            s.dirty = true
+            let out_note: Option<AiNote> = match s.lib.index(req.id) {
+                .Some(i) => .Some(ai_note_of(s.lib.notes[i], true))
+                .None => .None
+            }
+            (AiResponse { ok: true, note: out_note }, true)
+        }
+        _ => (AiResponse { ok: false, error: "Unknown command: ${req.op}" }, false)
+    }
+}

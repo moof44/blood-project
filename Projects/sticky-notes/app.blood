@@ -126,15 +126,24 @@ priv fn State.open_pane(mut s: State, id: u64) -> bool {
     true
 }
 
-priv fn State.show(mut s: State, id: u64) {
+pub fn State.show(mut s: State, id: u64) {
     if !s.open_pane(id) { return }
     s.jobs.push(.Raise(.Note(id)))
     s.jobs.push(.Focus(id))
 }
 
-priv fn State.drop_pane(mut s: State, id: u64) {
+pub fn State.drop_pane(mut s: State, id: u64) {
     let .Some(i) = s.pane(id) else { return }
     let _ = try s.panes.remove(i)
+}
+
+/// Refreshes an open note window after an external edit (such as from an AI command).
+pub fn State.sync_pane(mut s: State, id: u64) {
+    let .Some(p) = s.pane(id) else { return }
+    let .Some(i) = s.lib.index(id) else { s.drop_pane(id); return }
+    if s.lib.notes[i].trashed { s.drop_pane(id); return }
+    s.panes[p].ed = Editor.from_text(s.lib.notes[i].text, s.lib.notes[i].styles)
+    s.panes[p].shown = []
 }
 
 /// Reminders still to come.
@@ -169,11 +178,9 @@ pub fn State.start(move lib: Library, now_s: i64) -> State {
     s
 }
 
-/// At sign-in, show only notes that were open: no list and no new note.
-/// Returns false when there is nothing to show or wait for.
-pub fn State.start_quietly(mut s: State) -> bool {
-    s.list_open = false
-    !s.panes.is_empty() || s.waiting() > 0
+/// At sign-in, show notes that were open, or the notes list right away if none were open.
+pub fn State.start_at_login(mut s: State) {
+    if s.panes.is_empty() { s.list_open = true }
 }
 
 priv fn State.new_note(mut s: State) {

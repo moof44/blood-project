@@ -76,6 +76,9 @@ Add facts here only after running them, with the Blood version.
 - `v.text` and `v.text_box` don't paint their style's `bg`. Put the text in a `row` that has it.
 - A child with `on_click` inside an `on_input` area gets the click; the area doesn't.
 - `std.sys.Fs.stat(path).modified` works for sorting files by age.
+- `std.os.args()` omits `argv[0]` (the program name): `args[0]` is the first command-line argument.
+- `std.sys.Stdio.write_out` writes to redirected stdout even in a `/SUBSYSTEM:WINDOWS` executable,
+  so a desktop app can also serve JSON CLI subcommands.
 - To keep running with no windows, use `Runner.set_quit_policy(.Explicit)`; `sh.every` timers still fire.
 - Not tried yet: the rest of `ui.desktop`, or controlling other programs (no ready-made library was
   found; it would need calls to Windows functions through `extern service`).

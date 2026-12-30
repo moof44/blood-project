@@ -4,6 +4,8 @@ namespace sticky_notes
 priv const LOCK: str = "app.lock"
 /// A second launch creates this file; the running app then shows its list.
 priv const SHOW: str = "show-list"
+/// Folder where `StickyPad.exe ai ...` drops requests when the app is already running.
+priv const INBOX: str = "inbox"
 
 priv fn data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("STICKYPAD_DIR") is .Some(d) && !d.is_empty() { return d.clone() }
@@ -170,9 +172,177 @@ priv fn save_now(mut s: State, dir: str) needs { std.sys.Fs } {
     }
 }
 
+priv fn resolve_remind(req: AiRequest, now_s: i64, local_s: i64) -> (i64, i64) needs { std.sys.Clock } {
+    if req.remind.is_empty() { return (0, 0) }
+    let .Some(at_local) = parse_when(req.remind, local_s) else { return (0, 0) }
+    (at_local, from_local(at_local, now_s))
+}
+
+priv fn run_startup_op(mode: str) -> AiResponse needs { Registry, std.sys.Env } {
+    if mode == "on" {
+        if !set_startup(true) { return AiResponse { ok: false, error: "Windows did not accept the startup change.", startup: startup_label(startup_state()) } }
+    } else if mode == "off" {
+        if !set_startup(false) { return AiResponse { ok: false, error: "Windows did not accept the startup change.", startup: startup_label(startup_state()) } }
+    }
+    AiResponse { ok: true, startup: startup_label(startup_state()) }
+}
+
+/// Processes any queued AI requests in `<dir>/inbox/` on the live app state.
+priv fn process_inbox(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, Registry } {
+    let box = std.path.join(dir, INBOX)
+    if !(std.sys.Fs.exists(box) ?? false) { return }
+    let entries = std.sys.Fs.list(box) catch { std.sys.IoError { .. } => return }
+    let any = false
+    for e in entries {
+        if !(e.kind is .File) || !e.name.ends_with(".req.json") { continue }
+        let req_path = std.path.join(box, e.name)
+        let stem = e.name[0..e.name.len() - 9].clone()
+        let res_path = std.path.join(box, "${stem}.res.json")
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(req_path)?) } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => .None }
+        let _ = try std.sys.Fs.remove(req_path)
+        let decoded: Option<AiRequest> = match raw_opt {
+            .Some(raw) => try { .Some(std.json.decode<AiRequest>(raw)?) } catch { std.json.Bad { .. } => .None }
+            .None => .None
+        }
+        let res = match decoded {
+            .Some(req) => {
+                if req.op == "startup" {
+                    let out = run_startup_op(req.startup)
+                    s.startup = startup_state()
+                    r.invalidate(.List)
+                    out
+                } else {
+                    let (rem_local, rem_utc) = resolve_remind(req, s.now_s, s.local_s)
+                    let (out, changed) = apply_ai(req, mut s, rem_local, rem_utc)
+                    if changed {
+                        save_now(mut s, dir)
+                        r.invalidate(.List)
+                        if out.note is .Some(n) { r.invalidate(.Note(n.id)) }
+                    }
+                    out
+                }
+            }
+            .None => AiResponse { ok: false, error: "Invalid request JSON" }
+        }
+        let _ = try std.sys.Fs.write_durable(res_path, std.json.encode_pretty(res), .Stable)
+        any = true
+    }
+    if any { r.wake_now() }
+}
+
+priv fn emit_ai_json(json: str, out_file: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !out_file.is_empty() {
+        let _ = try std.sys.Fs.write_durable(out_file, json, .Stable)
+    }
+    let _ = try std.sys.Stdio.write_out("$json\n")
+}
+
+/// Runs `StickyPad.exe ai ...`, either via the live inbox (if running) or directly under `app.lock`.
+priv fn run_ai_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, Registry } {
+    let parsed = parse_ai_args(args)
+    if !parsed.error.is_empty() {
+        emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: parsed.error }), parsed.out_file)
+        return 1
+    }
+    if !parsed.text_file.is_empty() {
+        let got = std.sys.Fs.read_text(parsed.text_file) catch {
+            std.sys.IoError { .. } => {
+                emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Could not read --text-file: ${parsed.text_file}" }), parsed.out_file)
+                return 1
+            }
+            std.Malformed { .. } => {
+                emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Invalid UTF-8 in --text-file: ${parsed.text_file}" }), parsed.out_file)
+                return 1
+            }
+        }
+        parsed.req.text = got
+    }
+    if parsed.req.op == "startup" {
+        let res = run_startup_op(parsed.req.startup)
+        emit_ai_json(std.json.encode_pretty(res), parsed.out_file)
+        return if res.ok { 0 } else { 1 }
+    }
+
+    let dir = data_dir()
+    let ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !ready {
+        emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Cannot create data folder $dir" }), parsed.out_file)
+        return 1
+    }
+    let lock = std.sys.Fs.open(std.path.join(dir, LOCK), .ReadWriteCreate) catch {
+        std.sys.IoError { .. } => {
+            emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Cannot open lock file" }), parsed.out_file)
+            return 1
+        }
+    }
+    defer { let _ = try std.sys.Fs.close(move lock) }
+    let mine = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if mine {
+        let now_s = wall_s()
+        let lib = match load(dir, now_s) catch {
+            std.sys.IoError { .. } => {
+                emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Cannot read notes in $dir" }), parsed.out_file)
+                return 1
+            }
+        } {
+            .Fresh => Library {}
+            .Good(l) => l.clone()
+            .Recovered { lib: l, .. } => l.clone()
+        }
+        let s = State.start(move lib, now_s)
+        s.local_s = now_s + offset_s(now_s)
+        let (rem_local, rem_utc) = resolve_remind(parsed.req, s.now_s, s.local_s)
+        let (res, changed) = apply_ai(parsed.req, mut s, rem_local, rem_utc)
+        if changed {
+            let saved = try { save(dir, s.lib)?; true } catch { std.sys.IoError { .. } => false }
+            if !saved {
+                emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Could not save notes.json" }), parsed.out_file)
+                return 1
+            }
+        }
+        emit_ai_json(std.json.encode_pretty(res), parsed.out_file)
+        return if res.ok { 0 } else { 1 }
+    }
+
+    // StickyPad is currently running: talk to it through the inbox folder.
+    let box = std.path.join(dir, INBOX)
+    let box_ok = try { std.sys.Fs.make_dir_all(box)?; true } catch { std.sys.IoError { .. } => false }
+    if !box_ok {
+        emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Cannot create inbox folder" }), parsed.out_file)
+        return 1
+    }
+    let tag = "${std.time.wall_ns()}"
+    let req_path = std.path.join(box, "${tag}.req.json")
+    let res_path = std.path.join(box, "${tag}.res.json")
+    let wrote = try { std.sys.Fs.write_durable(req_path, std.json.encode_pretty(parsed.req), .Stable)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Could not write inbox request" }), parsed.out_file)
+        return 1
+    }
+    for _i in 0..100u64 {
+        if (std.sys.Fs.exists(res_path) ?? false) {
+            let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(res_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            let _ = try std.sys.Fs.remove(res_path)
+            if raw_opt is .Some(raw) && !raw.is_empty() {
+                emit_ai_json(raw, parsed.out_file)
+                let ok = try { std.json.decode<AiResponse>(raw)?.ok } catch { std.json.Bad { .. } => false }
+                return if ok { 0 } else { 1 }
+            }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    let _ = try std.sys.Fs.remove(req_path)
+    emit_ai_json(std.json.encode_pretty(AiResponse { ok: false, error: "Timed out waiting for running StickyPad" }), parsed.out_file)
+    1
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, Win32, TrayCallback, Registry } {
-        let quiet = std.os.args().contains(STARTUP_ARG)
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "ai" {
+            return run_ai_cli(args)
+        }
+        let quiet = args.contains(STARTUP_ARG)
         let dir = data_dir()
         let ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
         if !ready { std.sys.Stdio.eprintln("StickyPad: cannot create $dir"); return 1 }
@@ -209,7 +379,7 @@ pub fn main() -> u8 {
         }
         let s = State.start(move lib, wall_s())
         s.local_s = s.now_s + offset_s(s.now_s)
-        if quiet && !s.start_quietly() && status.is_empty() { return 0 }
+        if quiet { s.start_at_login() }
         s.startup = startup_state()
         if !status.is_empty() { s.status = status; s.list_open = true }
 
@@ -235,6 +405,7 @@ pub fn main() -> u8 {
             run_reminders(mut r, mut s, mut tray)
             sync_windows(mut r, mut s)
             run_jobs(mut r, mut s, dir)
+            process_inbox(mut r, mut s, dir)
             if s.dirty && s.now_s != saved_s {
                 save_now(mut s, dir)
                 saved_s = s.now_s
