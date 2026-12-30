@@ -73,6 +73,9 @@ Add facts here only after running them, with the Blood version.
   without C code: it makes a hidden window and gives Windows a `@c_fn` function to call.
 - `ui` has no italic setting. Load an italic font file into slot 16 or above with `Runner.font`.
 - A `button_box` style without `bg` is drawn white, even on a dark window.
+- `v.text` and `v.text_box` don't paint their style's `bg`. Put the text in a `row` that has it.
+- A child with `on_click` inside an `on_input` area gets the click; the area doesn't.
+- `std.sys.Fs.stat(path).modified` works for sorting files by age.
 - To keep running with no windows, use `Runner.set_quit_policy(.Explicit)`; `sh.every` timers still fire.
 - Not tried yet: the rest of `ui.desktop`, or controlling other programs (no ready-made library was
   found; it would need calls to Windows functions through `extern service`).

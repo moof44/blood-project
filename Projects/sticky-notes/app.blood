@@ -8,6 +8,8 @@ pub enum Win { List, Note(u64) }
 @derive(Eq)
 pub enum Job {
     Copy(str)
+    /// Copy, then show `say` at offset `at` of this note.
+    CopyFrom { id: u64, text: str, at: u64, say: str }
     Paste(u64)
     Focus(u64)
     Raise(Win)
@@ -36,6 +38,10 @@ pub enum Msg {
     Press { id: u64, at: u64, extend: bool, top: u64 }
     Release(u64)
     Copy { id: u64, cut: bool }
+    /// Copy the labelled value that starts at this offset.
+    CopyValue { id: u64, at: u64 }
+    /// Show or hide the password that starts at this offset.
+    Reveal { id: u64, at: u64 }
     Paste(u64)
     Pasted { id: u64, text: str }
     /// An editor operation from a button, which hands the keyboard back to the text.
@@ -75,6 +81,12 @@ pub struct Pane {
     /// Typing goes to the reminder box, so the note shows no caret.
     pub in_box: bool = false
     pub drag: bool = false
+    /// Where each password that is showing starts. Never saved: reopening the note hides them.
+    pub shown: Vec<u64> = []
+    /// Short message after copying, where it shows, and when it goes away.
+    pub said: str = ""
+    pub said_at: u64 = 0
+    pub said_until: i64 = 0
     /// Last always-on-top value given to the native window.
     pub level: Option<bool> = .None
 }
@@ -187,6 +199,25 @@ priv fn State.new_note(mut s: State) {
     s.show(id)
 }
 
+/// How long the message after copying stays, in seconds. It is cleared by a tick, so up to one more.
+priv const SAY_S: i64 = 2
+
+/// Shows a short message in a note.
+pub fn State.say(mut s: State, id: u64, at: u64, text: str) {
+    let .Some(p) = s.pane(id) else { return }
+    s.panes[p].said = text.clone()
+    s.panes[p].said_at = at
+    s.panes[p].said_until = s.now_s + SAY_S
+}
+
+/// Whether the selection covers any part of a password that shows as dots.
+priv fn hides_password(p: Pane) -> bool {
+    for f in fields_of(p.ed.text) {
+        if f.secret && !p.shown.contains(f.from) && f.from < p.ed.end() && f.to > p.ed.start() { return true }
+    }
+    false
+}
+
 priv fn State.edit(mut s: State, id: u64, op: Op, top: u64) {
     let .Some(p) = s.pane(id) else { return }
     let .Some(n) = s.lib.index(id) else { return }
@@ -195,6 +226,8 @@ priv fn State.edit(mut s: State, id: u64, op: Op, top: u64) {
     s.panes[p].follow = !(op is .Tick(_))
     if s.panes[p].panel is .Color { s.panes[p].panel = .None }
     if s.panes[p].ed.apply(op) {
+        s.panes[p].shown = follow(s.panes[p].shown, s.lib.notes[n].text, s.panes[p].ed.text)
+        s.panes[p].said = ""
         s.lib.notes[n].text = s.panes[p].ed.text.clone()
         s.lib.notes[n].styles = spans_of(s.panes[p].ed.styles)
         s.lib.notes[n].edited_s = s.now_s
@@ -251,9 +284,30 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Copy { id, cut } => {
             let .Some(p) = s.pane(id) else { return }
             if !s.panes[p].ed.has_selection() { return }
-            s.jobs.push(.Copy(s.panes[p].ed.selected().clone()))
+            let text = s.panes[p].ed.selected().clone()
+            if hides_password(s.panes[p]) {
+                // The real text is copied, so say that it holds more than the dots on screen.
+                let at = s.panes[p].ed.caret
+                s.jobs.push(.CopyFrom { id, text: move text, at: if cut { s.panes[p].ed.start() } else { at }, say: "Copied with passwords" })
+            } else { s.jobs.push(.Copy(move text)) }
             let top = s.panes[p].top
             if cut { s.edit(id, .Backspace, top) }
+        }
+        .CopyValue { id, at } => {
+            let .Some(p) = s.pane(id) else { return }
+            for f in fields_of(s.panes[p].ed.text) {
+                if f.from == at { s.jobs.push(.CopyFrom { id, text: s.panes[p].ed.text[f.from..f.to].clone(), at, say: "Copied" }) }
+            }
+            s.jobs.push(.Focus(id))
+        }
+        .Reveal { id, at } => {
+            let .Some(p) = s.pane(id) else { return }
+            let rest: Vec<u64> = []
+            for a in s.panes[p].shown { if a != at { rest.push(a) } }
+            if rest.len() == s.panes[p].shown.len() { rest.push(at) }
+            s.panes[p].shown = move rest
+            s.panes[p].follow = false
+            s.jobs.push(.Focus(id))
         }
         .Paste(id) => s.jobs.push(.Paste(id))
         .Pasted { id, text } => {
@@ -343,7 +397,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .Blocked => s.status = "Windows has this turned off. Turn it on in Settings > Apps > Startup."
             }
         }
-        .Tick => {}
+        .Tick => {
+            for i in 0..s.panes.len() {
+                if !s.panes[i].said.is_empty() && s.now_s >= s.panes[i].said_until { s.panes[i].said = "" }
+            }
+        }
         .Quit => cmds.quit()
     }
 }

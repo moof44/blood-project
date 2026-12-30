@@ -1,0 +1,109 @@
+namespace sticky_notes
+
+priv fn lib_with(text: str) -> Library {
+    let lib = Library {}
+    let _ = lib.add(1, 0)
+    lib.notes[0].text = text.clone()
+    lib
+}
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+test "only the app's own hourly copies are recognised" {
+    assert hourly_name(20817 * 86400 + 17 * 3600 + 65) == "notes.backup-20261230-170105.json"
+    assert is_hourly(hourly_name(5))
+    for name in ["notes.json", "notes.backup.json", "notes.before-import.json", "notes.backup-20261230-17010.json", "notes.backup-mine.json",
+        "notes.backup-20261230-170105 - Copy.json", "notes.backup-20261230x170105.json", "notes.backup-20261230-17010a.json", "x"] {
+        assert !is_hourly(name)
+    }
+}
+
+test "old hourly copies go, everything else stays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        for f in ["notes.before-import.json", "notes.backup-mine.json", "notes.damaged-5.json"] { std.sys.write_text(std.path.join("d", f), "keep")? }
+        save("d", lib_with("a"))?
+        let _ = load("d", 1)?
+        for i in 0..KEEP + 3 { back_up("d", lib_with("n$i"), i.to_i64() * 3600)? }
+        let all = names("d")?
+        let hourly: u64 = 0
+        for n in all { if is_hourly(n) { hourly += 1 } }
+        assert hourly == KEEP && !all.contains(hourly_name(2 * 3600)) && all.contains(hourly_name(3 * 3600))
+        for f in ["notes.before-import.json", "notes.backup-mine.json", "notes.damaged-5.json", BACKUP, FILE] { assert all.contains(f) }
+    }
+}
+
+test "damaged copies do not push out good ones" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        back_up("d", lib_with("good"), 0)?
+        for i in 1..KEEP + 2 { std.sys.write_text(std.path.join("d", hourly_name(i.to_i64() * 3600)), "{ broken")? }
+        back_up("d", lib_with("new"), 90 * 3600)?
+        assert names("d")?.contains(hourly_name(0))
+    }
+}
+
+test "recovery uses the newest copy that loads" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        save("d", lib_with("start"))?
+        let _ = load("d", 1)?
+        back_up("d", lib_with("one"), 3600)?
+        back_up("d", lib_with("two"), 7200)?
+        std.sys.write_text(std.path.join("d", hourly_name(10800)), "")?
+        std.sys.write_text("d/notes.json", "")?
+        let .Recovered { lib, kept, from } = load("d", 9)? else { assert false; return }
+        assert lib.notes[0].text == "two" && kept == "notes.damaged-9.json" && from == hourly_name(7200)
+        // A missing file is recovered the same way.
+        let .Recovered { lib: again, kept: none, .. } = load("d", 10)? else { assert false; return }
+        assert again.notes[0].text == "two" && none == ""
+    }
+}
+
+test "damaged or empty notes never replace a backup" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        save("d", lib_with("precious"))?
+        let _ = load("d", 1)?
+        for bad in ["", "{", "{}", "{\"notes\":[]}", "{\"notes\":[{\"id\":1,\"text\":\" \"}]}"] {
+            std.sys.write_text("d/notes.json", bad)?
+            let _ = load("d", 2)?
+            assert std.sys.Fs.read_text("d/notes.backup.json")?.contains("precious")
+        }
+        let before = names("d")?
+        back_up("d", Library {}, 3600)?
+        back_up("d", lib_with("  "), 7200)?
+        assert names("d")? == before
+    }
+}
+
+test "with no working backup the damaged file is still kept" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.write_text("d/notes.json", "{")?
+        std.sys.write_text("d/notes.backup.json", "{")?
+        let .Recovered { lib, kept, from } = load("d", 3)? else { assert false; return }
+        assert lib.notes.is_empty() && from == "" && std.sys.Fs.read_text(std.path.join("d", kept))? == "{"
+    }
+}
+
+test "a copy is due hourly and only when notes changed" {
+    let lib = lib_with("a")
+    let c = BackupClock.start(lib, 0, 3600)
+    lib.notes[0].text = "b"
+    assert !c.due(lib, 3599) && c.due(lib, 3600)
+    c.last = lib.clone()
+    assert !c.due(lib, 7300)
+    // Moving a window is not a change.
+    lib.notes[0].x = 50.0
+    lib.notes[0].open = false
+    assert !c.due(lib, 11000)
+    lib.notes[0].trashed = true
+    assert !c.due(lib, 11001) && c.due(lib, 14600)
+    // The PC's clock was set back a day.
+    assert c.due(lib, 14600 - 86400)
+}

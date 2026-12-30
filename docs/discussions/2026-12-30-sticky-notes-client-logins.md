@@ -6,7 +6,7 @@ The user keeps client account logins in StickyPad and often searches them: one n
 such as `Username: ...`, `Password: ...`, `2nd password: ...` and `TIN: ...`. Labels, capitals and order vary.
 They were imported from a text file on 2026-12-30. **Never put client data in this repository.**
 
-## Chosen by the user, to build next
+## Chosen by the user (both built 2026-12-30)
 
 1. **Copy and hide:** click a value to copy it; show passwords as dots until clicked.
 2. **Better backups:** back up hourly and keep the last few copies.

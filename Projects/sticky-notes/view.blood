@@ -282,11 +282,20 @@ priv fn due_strip(id: u64, s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn editor(id: u64, p: Pane, pp: Paper, w: f32, h: f32, focused: bool, mut v: ui.View<Msg>) {
-    let ed: view Editor = p.ed
-    let text: view str = ed.text
+    let text: view str = p.ed.text
+    let fields = fields_of(text)
+    // The same text and caret, with passwords marked to be drawn as dots. Offsets stay those of the real text.
+    let ed = Editor { text: text.to_owned(), styles: p.ed.styles.clone(), caret: p.ed.caret, anchor: p.ed.anchor }
+    let tails: Vec<Tail> = []
+    for f in fields {
+        if f.secret && !p.shown.contains(f.from) { for i in f.from..f.to { ed.styles[i] = ed.styles[i] | HIDDEN } }
+        let n = tails.len()
+        let at = line_start(text, f.from)
+        if n > 0 && tails[n - 1].at == at { tails[n - 1].w += buttons_w(f) } else { tails.push(Tail { at, w: 4.0 + buttons_w(f) }) }
+    }
     let advance = char_widths(ed, mut v)
     let styles: view Vec<u8> = ed.styles
-    let rows = wrap(text, styles, w, INDENT, { c, k, st => width_in(advance, c, k, st) })
+    let rows = wrap(text, styles, w, INDENT, { c, k, st => width_in(advance, c, k, st) }, tails)
 
     // Which rows are visible: start from the stored one and move only as far as needed.
     let cur = row_of(rows, ed.caret)
@@ -315,6 +324,14 @@ priv fn editor(id: u64, p: Pane, pp: Paper, w: f32, h: f32, focused: bool, mut v
         let sum = x_in(ed, rows[r], rows[r].to, advance) - indent_of(rows[r].kind)
         let real = span(ed, rows[r], rows[r].to, mut v)
         shrink.push(if sum > 0.0 && real > 0.0 { real / sum } else { 1.0 })
+    }
+
+    // The message after copying shows on its own line, or on the nearest one in view.
+    let said_row = rows.len()
+    if !p.said.is_empty() {
+        said_row = row_of(rows, p.said_at)
+        if said_row < top { said_row = top }
+        if said_row >= last { said_row = last - 1 }
     }
 
     let ink = rgb(pp.ink)
@@ -357,6 +374,8 @@ priv fn editor(id: u64, p: Pane, pp: Paper, w: f32, h: f32, focused: bool, mut v
                         v.rect("r", ui.Box { w: .Fixed(1.5), h: .Fixed(rh - 4.0), style: cs })
                     }
                 }
+                let say = if r == said_row { p.said.clone() } else { "" }
+                if row.first || !say.is_empty() { side(id, p, pp, fields, row, say, mut v) }
             }
         }
         if text.is_empty() {
@@ -365,7 +384,8 @@ priv fn editor(id: u64, p: Pane, pp: Paper, w: f32, h: f32, focused: bool, mut v
         }
     }
     v.describe_label("Note text")
-    v.describe(0, text)
+    // Screen readers get the same dots as the eye.
+    v.describe(0, masked(text, p.shown))
     let dragging = p.drag
     v.on_input { move e =>
         let r = top
@@ -410,11 +430,57 @@ priv fn editor(id: u64, p: Pane, pp: Paper, w: f32, h: f32, focused: bool, mut v
     }
 }
 
+priv const BUTTON_W: f32 = 24.0
+priv fn buttons_w(f: Field) -> f32 { if f.secret { BUTTON_W * 2.0 } else { BUTTON_W } }
+
+/// What sits at the right of a row: the message after copying, and the buttons for each value on
+/// the line. Drawn over the text's row but never over the text, because wrapping leaves room.
+priv fn side(id: u64, p: Pane, pp: Paper, fields: Vec<Field>, row: Row, say: str, mut v: ui.View<Msg>) {
+    let end = line_end(p.ed.text, row.from)
+    v.row("side", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.space()
+        if !say.is_empty() {
+            // Text doesn't paint its style's background, so the box around it does.
+            let bs = v.style(ui.Style { bg: .Some(rgb(pp.ink)), radius: 4.0, pad: ui.Insets.xy(7.0, 0.0) })
+            let f = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            let w = v.measure_text(say, f) + 16.0
+            let ss = v.style(ui.Style { font: f, color: .Some(rgb(pp.bg)) })
+            v.row("box", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center, style: bs }) { mut v =>
+                v.text("said", say, ss)
+                v.describe_live_polite()
+            }
+        }
+        if row.first {
+            for f in fields {
+                if f.from < row.from || f.from >= end { continue }
+                let label = p.ed.text[f.label_from..f.label_to]
+                if f.secret {
+                    let on = p.shown.contains(f.from)
+                    side_button("eye${f.from}", if on { "Hide $label" } else { "Show $label" }, if on { "eye.slash" } else { "eye" }, pp, .Reveal { id, at: f.from }, mut v)
+                }
+                let done = p.said == "Copied" && p.said_at == f.from
+                side_button("copy${f.from}", "Copy $label", if done { "checkmark" } else { "doc.on.doc" }, pp, .CopyValue { id, at: f.from }, mut v)
+            }
+        }
+    }
+}
+
+priv fn side_button(key: str, label: str, symbol: str, pp: Paper, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(pp.bg)), hover_bg: .Some(tint(pp, 0.16)), radius: 4.0 })
+    v.stack(key, ui.Box { w: .Fixed(BUTTON_W), h: .Fixed(20.0), style: st }) { mut v =>
+        v.system_symbol("i", symbol, 20.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: ui.Color.from_rgb(pp.ink, 0.75) })
+    }
+    v.on_click(move msg)
+    v.describe_label(label)
+}
+
 /// Character widths for one frame. Wrapping adds these up, so it needs one measurement per
 /// distinct character and not one per word. Keys combine the character, its style and heading.
 priv struct Widths { by_char: Map<u64, f32> }
 
 priv fn width_key(c: u32, kind: LineKind, style: u8) -> u64 {
+    // Every hidden character is one dot, whatever it really is.
+    if style & HIDDEN != 0 { return DOT.to_u64() * 8 + (style & (BOLD | ITALIC)).to_u64() + if kind is .Heading { 4 } else { 0 } }
     // Underline and strikethrough don't change the width.
     let face = (style & (BOLD | ITALIC)).to_u64() + if kind is .Heading { 4 } else { 0 }
     c.to_u64() * 8 + face
@@ -432,7 +498,7 @@ priv fn char_widths(ed: Editor, mut v: ui.View<Msg>) -> Widths {
             kind = marker(text[i + 1..line_end(text, i + 1)]).kind
         } else {
             let key = width_key(c, kind, ed.styles[i])
-            if !w.by_char.contains(key) { w.by_char.insert(key, v.measure_text(text[i..i + d.len], font_of(kind, ed.styles[i]))) }
+            if !w.by_char.contains(key) { w.by_char.insert(key, v.measure_text(drawn(ed, i, i + d.len), font_of(kind, ed.styles[i]))) }
         }
         i += d.len
     }
@@ -441,13 +507,25 @@ priv fn char_widths(ed: Editor, mut v: ui.View<Msg>) -> Widths {
 
 priv fn width_in(w: Widths, c: u32, k: LineKind, style: u8) -> f32 { w.by_char.lookup(width_key(c, k, style)) ?? 8.0 }
 
+/// What a run of one style looks like: its text, or a dot for each character of a hidden password.
+priv fn drawn(ed: Editor, from: u64, to: u64) -> str {
+    if from >= to || ed.styles[from] & HIDDEN == 0 { return ed.text[from..to].clone() }
+    let out = ""
+    let i = from
+    while i < to {
+        out.push("\u{2022}")
+        i += std.text.decode_char(ed.text, i).len
+    }
+    out
+}
+
 /// Measured width of a row's text up to `to`, adding up its styled parts.
 priv fn span(ed: Editor, row: Row, to: u64, mut v: ui.View<Msg>) -> f32 {
     let x: f32 = 0.0
     let at = row.from
     while at < to {
         let end = run_end(ed.text, ed.styles, at, to)
-        x += v.measure_text(ed.text[at..end], font_of(row.kind, ed.styles[at]))
+        x += v.measure_text(drawn(ed, at, end), font_of(row.kind, ed.styles[at]))
         at = end
     }
     x
@@ -462,13 +540,14 @@ priv fn runs(ed: Editor, row: Row, left: f32, rh: f32, ink: ui.Color, mut v: ui.
         let end = run_end(ed.text, ed.styles, at, row.to)
         let st = ed.styles[at]
         let f = font_of(row.kind, st)
-        let w = v.measure_text(ed.text[at..end], f)
+        let show = drawn(ed, at, end)
+        let w = v.measure_text(show, f)
         let ts = v.style(ui.Style { font: f, color: .Some(ink) })
         let line = v.style(ui.Style { bg: .Some(ink) })
         v.stack_ix(n, ui.Box { h: .Fill }) { mut v =>
             v.row("text", ui.Box { h: .Fill, align: .Center }) { mut v =>
                 v.spacer("x", .Fixed(x), .Fill)
-                v.text_box("t", ed.text[at..end], .Fixed(w + 12.0), .Fixed(rh), ts)
+                v.text_box("t", show, .Fixed(w + 12.0), .Fixed(rh), ts)
             }
             if st & UNDERLINE != 0 { rule("under", x, rh * 0.5 + f.size_pt * 0.5, w, line, mut v) }
             if st & STRIKE != 0 { rule("strike", x, rh * 0.5 + 0.5, w, line, mut v) }

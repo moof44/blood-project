@@ -55,16 +55,23 @@ priv fn sync_windows(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.Wi
     }
 }
 
+priv fn copy_text(mut r: ui.app.Runner<Win, Msg>, s: State, text: str) -> bool needs { ui.WindowHost } {
+    for p in s.panes {
+        let done = false
+        let _ = r.with_window(.Note(p.id)) { mut w => done = w.clipboard_write(text) }
+        if done { return true }
+    }
+    false
+}
+
 priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, Registry } {
     let jobs = std.mem.replace(mut s.jobs, [])
     for job in jobs {
         match job {
-            .Copy(text) => {
-                for p in s.panes {
-                    let done = false
-                    let _ = r.with_window(.Note(p.id)) { mut w => done = w.clipboard_write(text) }
-                    if done { break }
-                }
+            .Copy(text) => { let _ = copy_text(mut r, s, text) }
+            .CopyFrom { id, text, at, say } => {
+                s.say(id, at, if copy_text(mut r, s, text) { say } else { "Could not copy" })
+                r.invalidate(.Note(id))
             }
             .Paste(id) => {
                 let got: Option<str> = .None
@@ -100,7 +107,7 @@ priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs {
             .Export => {
                 s.status = try {
                     let path = export(dir, s.lib)?
-                    "Exported to $path"
+                    "Exported to $path. Passwords are left out."
                 } catch { std.sys.IoError { .. } => "Export failed: the file could not be written." }
                 r.invalidate(.List)
             }
@@ -131,6 +138,23 @@ priv fn run_reminders(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut tray: Tr
         }
     }
     if !due.is_empty() || !s.jobs.is_empty() { r.wake_now() }
+}
+
+/// Seconds between hourly backups. Tests set `STICKYPAD_BACKUP_S` so they need not wait an hour.
+priv fn backup_every() -> i64 needs { std.sys.Env } {
+    let set = std.sys.Env.var("STICKYPAD_BACKUP_S") ?? ""
+    let n = try { std.num.parse_i64(set)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if n > 0 { n } else { 3600 }
+}
+
+priv fn backup_if_due(mut c: BackupClock, mut s: State, dir: str) needs { std.sys.Fs } {
+    if !c.due(s.lib, s.now_s) { return }
+    let failed = "Could not make the hourly backup. Trying again in an hour."
+    let ok = try { back_up(dir, s.lib, s.local_s)?; true } catch { std.sys.IoError { .. } => false }
+    if ok {
+        c.last = s.lib.clone()
+        if s.status == failed { s.status = "" }
+    } else { s.status = failed }
 }
 
 priv fn save_now(mut s: State, dir: str) needs { std.sys.Fs } {
@@ -176,9 +200,10 @@ pub fn main() -> u8 {
                 l
             }
             .Good(l) => l.clone()
-            .Recovered { lib: l, kept } => {
-                status = if kept.is_empty() { "Notes restored from the backup." }
-                    else { "The notes file was damaged. Restored the backup; the damaged file is $kept" }
+            .Recovered { lib: l, kept, from } => {
+                status = if kept.is_empty() { "The notes file was missing. Restored $from" }
+                    else if from.is_empty() { "The notes file was damaged and no backup could be read. The damaged file is $kept" }
+                    else { "The notes file was damaged. Restored $from; the damaged file is $kept" }
                 l.clone()
             }
         }
@@ -198,6 +223,7 @@ pub fn main() -> u8 {
         let tray = Tray.open()
         defer tray.close()
         let saved_s: i64 = 0
+        let backups = BackupClock.start(s.lib, s.now_s, backup_every())
         while r.next(mut s, shell, draw, update) {
             s.now_s = wall_s()
             s.local_s = s.now_s + offset_s(s.now_s)
@@ -213,6 +239,7 @@ pub fn main() -> u8 {
                 save_now(mut s, dir)
                 saved_s = s.now_s
             }
+            backup_if_due(mut backups, mut s, dir)
             if (std.sys.Fs.exists(show) ?? false) {
                 let _ = try std.sys.Fs.remove(show)
                 s.list_open = true

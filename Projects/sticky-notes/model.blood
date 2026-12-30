@@ -82,21 +82,23 @@ pub fn Library.purge(mut lib: Library, id: u64) {
     lib.notes = move keep
 }
 
-/// First non-empty line without its marker, for window titles and the list.
+/// First non-empty line without its marker, for window titles and the list. Passwords show as dots.
 pub fn title_of(text: str) -> str {
-    for line in text.lines() {
+    let safe = masked(text)
+    for line in safe.lines() {
         let m = marker(line)
         let rest = line[m.len..line.len()].trim()
-        if !rest.is_empty() { return rest }
+        if !rest.is_empty() { return rest.clone() }
     }
     "New note"
 }
 
-/// Text after the title, on one line, for the list preview.
+/// Text after the title, on one line, for the list preview. Passwords show as dots.
 pub fn preview_of(text: str) -> str {
     let out = ""
     let seen = false
-    for line in text.lines() {
+    let safe = masked(text)
+    for line in safe.lines() {
         let m = marker(line)
         let rest = line[m.len..line.len()].trim()
         if rest.is_empty() { continue }
@@ -142,11 +144,13 @@ pub fn collect_tags(text: str, mut into: Vec<str>) {
     }
 }
 
-/// Every word must appear somewhere in the note; `#word` must be a whole tag.
+/// Every word must appear somewhere in the note; `#word` must be a whole tag. Password values are
+/// not searched: a result would give away what is hidden.
 pub fn matches(text: str, query: str) -> bool {
-    let low = std.text.ascii_lower_str(text)
+    let safe = masked(text)
+    let low = std.text.ascii_lower_str(safe)
     let tags: Vec<str> = []
-    collect_tags(text, mut tags)
+    collect_tags(safe, mut tags)
     for word in std.text.ascii_lower_str(query).split(" ") {
         if word.is_empty() || word == "#" { continue }
         let hit = if word.starts_with("#") { tags.contains(word) } else { low.contains(word) }
@@ -177,7 +181,7 @@ pub fn Library.listed(lib: Library, query: str, trash: bool) -> Vec<u64> {
 /// Tags used by notes outside the trash.
 pub fn Library.tags(lib: Library) -> Vec<str> {
     let out: Vec<str> = []
-    for n in lib.notes { if !n.trashed { collect_tags(n.text, mut out) } }
+    for n in lib.notes { if !n.trashed { collect_tags(masked(n.text), mut out) } }
     out.sort()
     out
 }
@@ -219,13 +223,46 @@ priv fn push_markdown(text: str, styles: Vec<u8>, from: u64, to: u64, mut out: s
     }
 }
 
-/// All notes outside the trash as one Markdown document.
+/// Whether any note has something written in it.
+pub fn Library.has_text(lib: Library) -> bool {
+    for n in lib.notes { if !n.text.trim().is_empty() { return true } }
+    false
+}
+
+/// Whether two libraries hold the same notes. Moving, resizing or opening a window is no difference.
+pub fn Library.same_notes(a: Library, b: Library) -> bool {
+    if a.notes.len() != b.notes.len() { return false }
+    for i in 0..a.notes.len() {
+        let x: view Note = a.notes[i]
+        let y: view Note = b.notes[i]
+        if x.id != y.id || x.text != y.text || x.styles != y.styles || x.color != y.color { return false }
+        if x.trashed != y.trashed || x.on_top != y.on_top || x.remind_s != y.remind_s { return false }
+    }
+    true
+}
+
+/// The text and its styles, one per byte, with passwords replaced by dots.
+priv fn masked_styles(text: str, styles: Vec<u8>) -> (str, Vec<u8>) {
+    let marks: Vec<u8> = []
+    let at: u64 = 0
+    for f in fields_of(text) {
+        if !f.secret { continue }
+        for i in at..f.from { marks.push(styles[i]) }
+        for _i in 0..DOTS.len() { marks.push(0) }
+        at = f.to
+    }
+    for i in at..text.len() { marks.push(styles[i]) }
+    (masked(text), marks)
+}
+
+/// All notes outside the trash as one Markdown document. Passwords are left out: the file is for
+/// reading and sharing, and the backups hold everything.
 pub fn Library.to_markdown(lib: Library) -> str {
     let out = "# Sticky notes\n"
     for i in lib.listed("", false) {
         out.push("\n---\n\n")
-        let text: view str = lib.notes[i].text
-        let styles = styles_of(lib.notes[i].styles, text.len())
+        let plain: view str = lib.notes[i].text
+        let (text, styles) = masked_styles(plain, styles_of(lib.notes[i].styles, plain.len()))
         let at: u64 = 0
         loop {
             let end = line_end(text, at)

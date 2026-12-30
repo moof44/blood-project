@@ -20,11 +20,27 @@ Our own version of Windows Sticky Notes, written in Blood. "StickyPad" is a work
 | Seven colours, one dark | `#tags`: click one to filter |
 | Bold, italic, underline, strikethrough | Reminders: the note opens by itself and stays on top until answered |
 | Bullets, headings, undo and redo | Trash with restore; deleting forever takes two clicks |
-| Saves by itself | Backup, and recovery from a damaged file |
+| Saves by itself | One-click copying of logins, with passwords shown as dots |
+| | Hourly backups, and recovery from a damaged file |
 | | Optional start with Windows, off by default |
 | | No account; notes stay in one readable file; Markdown export |
 
 **Not included:** pictures, sync, repeating reminders.
+
+## Logins
+
+A line such as `Username: ana`, `2nd password: x` or `TIN: 123` gets a copy button at its right edge. It
+copies only the part after the label. Passwords show as dots; click the eye to show one, and again to
+hide it. Closing the note hides it too.
+
+- Labels work in any capitals. Words like `password`, `pass`, `pw` and `PIN` count as passwords, and so do
+  common misspellings. The label needs `:` or `=` after it (for passwords, ` - ` works too). A password
+  on the line below its label is **not** hidden.
+- Passwords are also dots in the notes list, window titles, reminders and what screen readers get.
+- Search and tags ignore password values. Export leaves them out.
+- Selecting text and pressing Ctrl+C or Ctrl+X takes the real password, and the note says so.
+- Dots only stop people reading the screen. `notes.json` and the backups hold passwords as plain text,
+  and Windows keeps copied text in its clipboard history if that is turned on.
 
 ## Reminders
 
@@ -56,8 +72,17 @@ Typing `- `, `[ ] ` or `# ` at the start of a line works too.
 ## Where notes are kept
 
 `%APPDATA%\StickyPad\notes.json`. Set `STICKYPAD_DIR` to use another folder; always do this when testing.
-`notes.backup.json` is a copy made each time the app starts, so recovering from it loses what was
-written since then. A damaged file is renamed, never overwritten.
+
+Backups are in the same folder:
+
+- `notes.backup.json` is a copy made each time the app starts.
+- `notes.backup-<date>-<time>.json` is made hourly while the app runs, if a note changed. The last 8
+  working ones are kept. The app deletes only files with exactly this kind of name.
+
+If `notes.json` is damaged or missing, the app loads the newest backup that works and says which. A
+damaged file is renamed, never overwritten, and damaged or empty notes never replace a backup.
+
+To go back to a backup yourself: click Quit, rename `notes.json`, then copy the backup to `notes.json`.
 
 ## Code
 
@@ -65,6 +90,7 @@ written since then. A damaged file is renamed, never overwritten.
 |---|---|
 | `model.blood` | Notes, search, tags, trash |
 | `editor.blood` | Text editing and line wrapping |
+| `secrets.blood` | Finding labelled values and hiding passwords |
 | `when.blood` | Reading and writing reminder times |
 | `storage.blood` | Loading, saving, backup, export |
 | `app.blood` | App state and what each message does |

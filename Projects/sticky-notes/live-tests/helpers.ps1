@@ -50,4 +50,6 @@ function Click($h,$x,$y){ $k=[W]::GetDpiForWindow($h)/96; $l=[IntPtr](([int]($y*
 function Shot($h,$f){ $r=New-Object W+R;[void][W]::GetWindowRect($h,[ref]$r);$b=New-Object Drawing.Bitmap(($r.Rt-$r.L),($r.B-$r.T));$g=[Drawing.Graphics]::FromImage($b);$d=$g.GetHdc();[void][W]::PrintWindow($h,$d,2);$g.ReleaseHdc($d);$b.Save("$Work\$f.png") }
 function Notes { [IO.File]::ReadAllText("$env:STICKYPAD_DIR\notes.json")|ConvertFrom-Json }
 function Titles($p){ ([W]::Of($p.Id)|%{[W]::Title($_)}) -join ' | ' }
+# Only one script at a time may use the clipboard. Release with $clip.ReleaseMutex().
+$clip=New-Object Threading.Mutex($false,'StickyPadTestClipboard')
 $script:started=@()

@@ -10,6 +10,7 @@ try {
  [W]::Ctrl($n,0x54,$false); Start-Sleep 1; $d=Notes; Check 'Ctrl+T makes a checklist' ($d.notes[0].text -eq '[ ] one two')
  [W]::Key($n,13); [W]::Key($n,8); [W]::Ctrl($n,0x4C,$true); Send-Text $n "dot"; Start-Sleep 1; $d=Notes; Check 'Backspace clears a checkbox, Ctrl+Shift+L makes a bullet' ($d.notes[0].text -eq "[ ] one two`n- dot")
  Add-Type -AssemblyName System.Windows.Forms
+ [void]$clip.WaitOne()
  $o=[Windows.Forms.Clipboard]::GetDataObject(); $fmt=@(if($o){$o.GetFormats()})
  if($fmt.Count -eq 0 -or ($fmt|?{$_ -notmatch 'Text|String|Locale'}).Count -eq 0){
   $had=if($fmt.Count){[Windows.Forms.Clipboard]::GetText()}else{$null}
@@ -18,6 +19,7 @@ try {
   [W]::Key($n,0x28);[W]::Key($n,0x23);[W]::Ctrl($n,0x56,$false);Start-Sleep 2;$d=Notes; Check 'Ctrl+V pastes' (([regex]::Matches($d.notes[0].text,'one two')).Count -eq 2)
   if($had){[Windows.Forms.Clipboard]::SetText($had)}else{[Windows.Forms.Clipboard]::Clear()}
  } else {"SKIP clipboard: it holds something that is not plain text"}
+ $clip.ReleaseMutex()
  1..30|%{Send-Text $n "`nrow $_"}; Start-Sleep 1; Shot $n 'long'
  Btn $n 'All notes*'; $l=Win $p 'StickyPad'; Btn $n 'Move to trash*'
  Click $l 150 72; Send-Text $l "zzz"; Start-Sleep -Milliseconds 500; Shot $l 'search'

@@ -30,6 +30,8 @@ pub const BOLD: u8 = 1
 pub const ITALIC: u8 = 2
 pub const UNDERLINE: u8 = 4
 pub const STRIKE: u8 = 8
+/// Display only, never saved: the character is part of a hidden password and is drawn as a dot.
+pub const HIDDEN: u8 = 16
 
 /// One style per byte of a text of `len` bytes. Spans that don't fit are cut, never trusted.
 pub fn styles_of(spans: Vec<Span>, len: u64) -> Vec<u8> {
@@ -425,15 +427,20 @@ pub struct Row {
     pub first: bool
 }
 
+/// Room kept free at the right of the line starting at `at`, for its buttons.
+@derive(Copy, Eq)
+pub struct Tail { pub at: u64, pub w: f32 }
+
 /// Splits text into rows no wider than `width`, breaking at spaces where possible.
 /// `advance` gives the width of one character in a line of the given kind, in the given style.
-pub fn wrap(text: str, styles: Vec<u8>, width: f32, indent: f32, advance: (u32, LineKind, u8) -> f32) -> Vec<Row> {
+pub fn wrap(text: str, styles: Vec<u8>, width: f32, indent: f32, advance: (u32, LineKind, u8) -> f32, tails: Vec<Tail> = []) -> Vec<Row> {
     let rows: Vec<Row> = []
     let at: u64 = 0
     loop {
         let end = line_end(text, at)
         let m = marker(text[at..end])
         let room = if m.kind is .Plain | .Heading { width } else { width - indent }
+        for t in tails { if t.at == at { room -= t.w } }
         let from = at + m.len
         let i = from
         let brk = from
@@ -445,7 +452,7 @@ pub fn wrap(text: str, styles: Vec<u8>, width: f32, indent: f32, advance: (u32, 
             let c: u32 = d.c
             let w = advance(c, m.kind, styles[i])
             // Trailing spaces may hang past the edge.
-            if x + w > room && i > from && c != 32 {
+            if x + w > room && i > from && (c != 32 || styles[i] & HIDDEN != 0) {
                 let cut = if brk > from { brk } else { i }
                 let used = if brk > from { brk_x } else { x }
                 rows.push(Row { from, to: cut, kind: m.kind, first })
@@ -457,7 +464,8 @@ pub fn wrap(text: str, styles: Vec<u8>, width: f32, indent: f32, advance: (u32, 
             }
             x += w
             i += d.len
-            if c == 32 { brk = i; brk_x = x }
+            // Breaking at a space inside a hidden password would show where the space is.
+            if c == 32 && styles[i - d.len] & HIDDEN == 0 { brk = i; brk_x = x }
         }
         rows.push(Row { from, to: end, kind: m.kind, first })
         if end >= text.len() { break }

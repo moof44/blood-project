@@ -1,5 +1,5 @@
-/// Loading and saving. The library is one JSON file, replaced atomically, plus a backup of the
-/// last version that loaded correctly.
+/// Loading and saving. The library is one JSON file, replaced atomically. Backups are a copy made at
+/// each start and hourly copies made while the app runs.
 namespace sticky_notes
 
 pub const FILE: str = "notes.json"
@@ -9,8 +9,9 @@ pub const EXPORT: str = "notes-export.md"
 pub enum Loaded {
     Fresh
     Good(Library)
-    /// The main file was damaged; it was kept under `kept` and the backup was used if possible.
-    Recovered { lib: Library, kept: str }
+    /// The main file was missing or damaged. A damaged one was kept under `kept`; `from` names the
+    /// backup that was used and is empty when none could be.
+    Recovered { lib: Library, kept: str, from: str }
 }
 
 priv fn read_library(path: str) -> Option<Library> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -21,27 +22,129 @@ priv fn read_library(path: str) -> Option<Library> needs { std.sys.Fs } fails { 
     .Some(lib)
 }
 
+/// `notes.backup-20261230-172000.json`. Only files named exactly like this are ever deleted.
+priv const HOURLY_START: str = "notes.backup-"
+priv const HOURLY_END: str = ".json"
+/// Working hourly copies to keep.
+pub const KEEP: u64 = 8
+
+pub fn is_hourly(name: str) -> bool {
+    if !name.starts_with(HOURLY_START) || !name.ends_with(HOURLY_END) { return false }
+    if name.len() != HOURLY_START.len() + 15 + HOURLY_END.len() { return false }
+    for i in 0..15u64 {
+        let b = name.byte(HOURLY_START.len() + i)
+        if i == 8 { if b != '-' { return false } } else if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// The name of a copy made when the user's clock shows `local_s`.
+pub fn hourly_name(local_s: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: local_s * 1_000_000_000 })
+    let day = std.time.format_date(t.date).replace("-", "")
+    let time = std.time.format_time(t.time).replace(":", "")
+    "$HOURLY_START$day-${time[0..6]}$HOURLY_END"
+}
+
+/// Names of the app's own backups, most recently written first.
+priv fn backups(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let times: Vec<i64> = []
+    for e in std.sys.Fs.list(dir)? {
+        if !(e.kind is .File) || !(e.name == BACKUP || is_hourly(e.name)) { continue }
+        let at = std.sys.Fs.stat(std.path.join(dir, e.name))?.modified.ns
+        names.push(e.name.clone())
+        times.push(at)
+        let i = names.len() - 1
+        while i > 0 {
+            // On equal times the later name comes first, and the start-up copy last.
+            let before: view str = names[i - 1]
+            let newer = if at != times[i - 1] { at > times[i - 1] } else { before == BACKUP || (e.name != BACKUP && e.name > before) }
+            if !newer { break }
+            names[i] = names[i - 1].clone()
+            times[i] = times[i - 1]
+            i -= 1
+        }
+        names[i] = e.name.clone()
+        times[i] = at
+    }
+    names
+}
+
+/// The newest backup that loads. One with nothing written in it is used only if there is no other.
+priv fn newest_backup(dir: str) -> Option<(str, Library)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blank: Option<(str, Library)> = .None
+    let unread = ""
+    for name in backups(dir)? {
+        let path = std.path.join(dir, name)
+        let got = read_library(path) catch { std.sys.IoError { .. } => { unread = path.clone(); .None } }
+        if got is .Some(lib) {
+            if lib.has_text() { return .Some((name.clone(), lib.clone())) }
+            if blank is .None { blank = .Some((name.clone(), lib.clone())) }
+        }
+    }
+    // Don't start empty just because a file is briefly locked: this fails again if it still is.
+    if !unread.is_empty() {
+        if read_library(unread)? is .Some(lib) { return .Some((unread.clone(), lib.clone())) }
+    }
+    blank
+}
+
 /// Fails only when the folder can't be read or written; the caller must then not save over it.
 pub fn load(dir: str, now_s: i64) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let main = std.path.join(dir, FILE)
-    let backup = std.path.join(dir, BACKUP)
     let have_main = std.sys.Fs.exists(main)?
     if have_main {
         if read_library(main)? is .Some(lib) {
-            save_to(backup, lib)?
+            // Notes with nothing in them never replace a backup that may have something.
+            if lib.has_text() { save_to(std.path.join(dir, BACKUP), lib)? }
             return .Good(lib.clone())
         }
     }
+    let best = newest_backup(dir)?
     let kept = ""
     if have_main {
         kept = "notes.damaged-${now_s}.json"
         std.sys.Fs.rename(main, std.path.join(dir, kept))?
     }
-    if std.sys.Fs.exists(backup)? {
-        if read_library(backup)? is .Some(lib) { return .Recovered { lib: lib.clone(), kept } }
+    if best is .Some((from, lib)) { return .Recovered { lib: lib.clone(), kept, from: from.clone() } }
+    if have_main { .Recovered { lib: Library {}, kept, from: "" } } else { .Fresh }
+}
+
+/// Writes an hourly copy, then deletes the oldest ones once `KEEP` newer copies are known to load.
+pub fn back_up(dir: str, lib: Library, local_s: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !lib.has_text() { return }
+    save_to(std.path.join(dir, hourly_name(local_s)), lib)?
+    let good: u64 = 0
+    for name in backups(dir)? {
+        if !is_hourly(name) { continue }
+        let path = std.path.join(dir, name)
+        if good >= KEEP { std.sys.Fs.remove(path)?; continue }
+        let got = read_library(path) catch { std.sys.IoError { .. } => .None }
+        if got is .Some(old) && old.has_text() { good += 1 }
     }
-    if have_main { .Recovered { lib: Library {}, kept } } else { .Fresh }
+}
+
+/// Decides when an hourly copy is due.
+pub struct BackupClock {
+    pub every_s: i64
+    pub next_s: i64
+    /// The notes as last backed up.
+    pub last: Library
+}
+
+/// `lib` is what was just loaded, which the start-up copy already covers.
+pub fn BackupClock.start(lib: Library, now_s: i64, every_s: i64) -> BackupClock {
+    BackupClock { every_s, next_s: now_s + every_s, last: lib.clone() }
+}
+
+/// True once per period, and only if the notes changed since the last copy.
+pub fn BackupClock.due(mut c: BackupClock, lib: Library, now_s: i64) -> bool {
+    // If the PC's clock was set back, don't wait for it to catch up.
+    if now_s < c.next_s && c.next_s - now_s <= c.every_s { return false }
+    c.next_s = now_s + c.every_s
+    !lib.same_notes(c.last)
 }
 
 priv fn save_to(path: str, lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
