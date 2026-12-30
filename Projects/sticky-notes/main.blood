@@ -86,6 +86,11 @@ priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs {
                 if !r.is_open(.Note(id)) { s.jobs.push(.Focus(id)); continue }
                 let _ = r.send(mut s, .Note(id), .Tick) { mut _s, move _m, mut cmds => cmds.focus(ui.key("root").child("edit")) }
             }
+            .FocusSearch => {
+                if !s.list_open { continue }
+                if !r.is_open(.List) { s.jobs.push(.FocusSearch); continue }
+                let _ = r.send(mut s, .List, .Tick) { mut _s, move _m, mut cmds => cmds.focus(ui.key("root").child("search")) }
+            }
             .Raise(win) => {
                 let wanted = match win { .List => s.list_open, .Note(id) => s.pane(id) is .Some(_) }
                 if !wanted { continue }
@@ -119,13 +124,14 @@ priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs {
 }
 
 /// Announces due reminders and keeps the icon near the clock while any are waiting or unanswered.
-priv fn run_reminders(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut tray: Tray) needs { Win32 } {
+priv fn run_reminders(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut tray: Tray) needs { Win32, std.sys.Env } {
     let due = s.ring_due()
     let waiting = s.waiting()
     let ringing: Option<u64> = .None
     for n in s.lib.notes { if n.ringing { ringing = .Some(n.id) } }
     if waiting == 0 && ringing is .None { tray.hide(); return }
     let _ = tray.show(if waiting == 0 { "StickyPad" } else if waiting == 1 { "StickyPad: 1 reminder waiting" } else { "StickyPad: ${waiting} reminders waiting" })
+    if !due.is_empty() { play_alarm() }
     for id in due {
         if s.lib.index(id) is .Some(i) {
             // The note itself opens too, so nothing is lost if Windows holds the notification back.

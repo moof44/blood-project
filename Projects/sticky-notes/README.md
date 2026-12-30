@@ -18,7 +18,7 @@ Our own version of Windows Sticky Notes, written in Blood. "StickyPad" is a work
 | Separate note windows that reopen where they were | Keep any note on top of other windows |
 | List of all notes with search | Checklists with clickable boxes and a count |
 | Seven colours, one dark | `#tags`: click one to filter |
-| Bold, italic, underline, strikethrough | Reminders: the note opens by itself and stays on top until answered |
+| Bold, italic, underline, strikethrough | Reminders: plays an alarm sound, opens the note on top with a red bar until answered |
 | Bullets, headings, undo and redo | Trash with restore; deleting forever takes two clicks |
 | Saves by itself | One-click copying of logins, with passwords shown as dots |
 | | Hourly backups, and recovery from a damaged file |

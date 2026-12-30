@@ -675,6 +675,7 @@ priv fn draw_list(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .OpenList)
 }
 
 /// The "Start with Windows" checkbox.

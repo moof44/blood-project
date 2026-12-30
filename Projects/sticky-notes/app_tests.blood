@@ -183,6 +183,13 @@ test "starting with Windows is off until asked and never overrides Windows" {
     assert s.jobs.len() == 2 && s.status.contains("Settings")
 }
 
+test "Ctrl+F opens the list and focuses search" {
+    let s = with_note("hello")
+    s.jobs = []
+    send(mut s, .OpenList)
+    assert s.list_open && s.jobs == [.Raise(.List), .FocusSearch]
+}
+
 test "at sign-in it shows open notes or the notes list right away" {
     let s = with_note("a")
     s.start_at_login()

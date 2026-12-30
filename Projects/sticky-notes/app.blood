@@ -12,6 +12,7 @@ pub enum Job {
     CopyFrom { id: u64, text: str, at: u64, say: str }
     Paste(u64)
     Focus(u64)
+    FocusSearch
     Raise(Win)
     Export
     /// Set a reminder at this time on the user's clock.
@@ -274,6 +275,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .OpenList => {
             s.list_open = true
             s.jobs.push(.Raise(.List))
+            s.jobs.push(.FocusSearch)
         }
         .CloseList => s.list_open = false
         .Edit { id, op, top } => s.edit(id, op, top)

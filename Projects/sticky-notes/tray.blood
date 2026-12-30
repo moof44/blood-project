@@ -10,6 +10,8 @@ extern service Win32 {
     fn set_long(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
     fn create_icon(module: u64, w: i32, h: i32, planes: u8, bits: u8, @ptr mask: Option<[u8]>, @ptr pixels: Option<[u8]>) -> u64 = "CreateIcon"
     fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn play_sound(@ptr name: Option<[u16]>, module: u64, flags: u32) -> i32 = "PlaySoundW"
+    fn beep(kind: u32) -> i32 = "MessageBeep"
 }
 
 extern service TrayCallback {
@@ -135,6 +137,20 @@ pub fn Tray.clicked(t: Tray) -> Click needs { Win32 } {
     if t.hwnd == 0 { return .None }
     let l = Win32.set_long(t.hwnd, USER_DATA, 0)
     if l == 0 { .None } else if l == BALLOON_CLICK { .Notification } else { .Icon }
+}
+
+/// Plays a Windows alarm sound when a reminder becomes due, even if toast notifications are muted.
+pub fn play_alarm() needs { Win32, std.sys.Env } {
+    if std.sys.Env.var("STICKYPAD_MUTE") is .Some(v) && !v.is_empty() { return }
+    let media = std.path.join(std.sys.Env.var("SystemRoot") ?? "C:\\Windows", "Media")
+    // SND_FILENAME (0x20000) | SND_ASYNC (0x1) | SND_NODEFAULT (0x2)
+    let flags: u32 = 0x0002_0003
+    let alarm = std.sys.utf8_to_utf16_nul(std.path.join(media, "Alarm01.wav"))
+    if Win32.play_sound(.Some(alarm[..]), 0, flags) != 0 { return }
+    let cal = std.sys.utf8_to_utf16_nul(std.path.join(media, "Windows Notify Calendar.wav"))
+    if Win32.play_sound(.Some(cal[..]), 0, flags) != 0 { return }
+    // MB_ICONEXCLAMATION fallback
+    let _ = Win32.beep(0x30)
 }
 
 pub fn Tray.close(mut t: Tray) needs { Win32 } {
