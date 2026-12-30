@@ -1,0 +1,113 @@
+namespace sticky_notes
+
+priv fn with_note(text: str) -> State {
+    let lib = Library {}
+    let _ = lib.add(1, 0)
+    lib.notes[0].text = text.clone()
+    State.start(move lib, 100)
+}
+
+priv fn send(mut s: State, move msg: Msg) {
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, move msg, mut c)
+}
+
+test "editing updates the saved note and its time" {
+    let s = with_note("hi")
+    s.dirty = false
+    send(mut s, .Edit { id: 1, op: .Insert(" there"), top: 0 })
+    assert s.lib.notes[0].text == "hi there" && s.lib.notes[0].edited_s == 100 && s.dirty
+}
+
+test "cut copies first and then removes" {
+    let s = with_note("hello")
+    s.jobs = []
+    send(mut s, .Edit { id: 1, op: .SelectAll, top: 0 })
+    send(mut s, .Copy { id: 1, cut: true })
+    assert s.jobs.len() == 1 && s.jobs[0] == .Copy("hello")
+    assert s.lib.notes[0].text == ""
+}
+
+test "closing keeps a written note and drops an empty one" {
+    let s = with_note("keep")
+    send(mut s, .New)
+    assert s.panes.len() == 2
+    send(mut s, .CloseNote(2))
+    send(mut s, .CloseNote(1))
+    assert s.panes.is_empty() && s.lib.notes.len() == 1 && !s.lib.notes[0].open
+    send(mut s, .Open(1))
+    assert s.panes.len() == 1 && s.panes[0].ed.text == "keep"
+}
+
+test "deleting goes to the trash, shows the list, and forever needs two clicks" {
+    let s = with_note("old")
+    send(mut s, .Trash(1))
+    assert s.list_open && s.panes.is_empty() && s.lib.notes[0].trashed
+    send(mut s, .Purge(1))
+    send(mut s, .ShowTrash(true))
+    send(mut s, .Purge(1))
+    assert s.lib.notes.len() == 1
+    send(mut s, .Purge(1))
+    assert s.lib.notes.is_empty()
+}
+
+test "a new note opens beside the focused one in the same colour" {
+    let s = with_note("a")
+    s.lib.notes[0].color = 3
+    s.lib.notes[0].x = 100.0
+    s.lib.notes[0].placed = true
+    send(mut s, .Changed { win: .Note(1), w: 300.0, h: 300.0, focused: true })
+    send(mut s, .New)
+    assert s.lib.notes[1].color == 3 && s.lib.notes[1].x == 132.0 && s.lib.notes[1].placed
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    cmds
+}
+priv fn draw_one(s: State, mut v: ui.View<Msg>) { draw(.Note(1), s, mut v) }
+priv fn draw_all(s: State, mut v: ui.View<Msg>) { draw(.List, s, mut v) }
+
+test "typing and clicking a checkbox work through the note window" {
+    let s = with_note("[ ] milk")
+    let w = ui.Scene.open<Msg>(256, 300.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_one)
+    w.input_with(mut s, .Down { x: 20.0, y: 22.0 }, draw_one, on)
+    w.input_with(mut s, .Up { x: 20.0, y: 22.0 }, draw_one, on)
+    assert s.lib.notes[0].text == "[x] milk"
+    w.input_with(mut s, .Commit { text: "!" }, draw_one, on)
+    assert s.lib.notes[0].text == "[x] milk!"
+    w.input_with(mut s, .Key { key: .Enter }, draw_one, on)
+    w.input_with(mut s, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, draw_one, on)
+    assert s.lib.notes[0].text == "[x] milk!"
+}
+
+test "long notes scroll to the caret and stay inside the window" {
+    let text = ""
+    for i in 0..200u64 { text.push("line ${i} of a long note that wraps around\n") }
+    let s = with_note(text)
+    let w = ui.Scene.open<Msg>(256, 300.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_one)
+    let edit = ui.key("root").child("edit")
+    assert w.control(edit) is .Some(_)
+    w.input_with(mut s, .Down { x: 40.0, y: 60.0 }, draw_one, on)
+    w.input_with(mut s, .Up { x: 40.0, y: 60.0 }, draw_one, on)
+    // The caret started at the end, so the click lands far down the note.
+    assert s.panes[0].top > 100 && s.panes[0].ed.caret > text.len() / 2
+}
+
+test "the list opens a note and its search filters" {
+    let s = with_note("groceries #home")
+    send(mut s, .CloseNote(1))
+    s.list_open = true
+    let w = ui.Scene.open<Msg>(256, 380.0, 560.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_all)
+    w.input_with(mut s, .Down { x: 100.0, y: 160.0 }, draw_all, on)
+    w.input_with(mut s, .Up { x: 100.0, y: 160.0 }, draw_all, on)
+    assert s.panes.len() == 1
+    send(mut s, .Query("nothing like this"))
+    assert s.lib.listed(s.query, false).is_empty()
+}

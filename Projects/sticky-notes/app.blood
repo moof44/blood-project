@@ -1,0 +1,229 @@
+/// App state and what each message does to it. No files or native windows here: `main` does those.
+namespace sticky_notes
+
+@derive(Copy, Eq, Show)
+pub enum Win { List, Note(u64) }
+
+/// Work that needs the system, picked up by `main` after each turn.
+@derive(Eq)
+pub enum Job {
+    Copy(str)
+    Paste(u64)
+    Focus(u64)
+    Raise(Win)
+    Export
+}
+
+@derive(Eq)
+pub enum Msg {
+    New
+    Open(u64)
+    CloseNote(u64)
+    OpenList
+    CloseList
+    /// An editor operation, with the first visible row when it happened.
+    Edit { id: u64, op: Op, top: u64 }
+    Scroll { id: u64, top: u64 }
+    /// Mouse pressed in the text: moves the caret and starts a drag selection.
+    Press { id: u64, at: u64, extend: bool, top: u64 }
+    Release(u64)
+    Copy { id: u64, cut: bool }
+    Paste(u64)
+    Pasted { id: u64, text: str }
+    Palette(u64)
+    Color { id: u64, color: u64 }
+    OnTop(u64)
+    Trash(u64)
+    Restore(u64)
+    Purge(u64)
+    Query(str)
+    ShowTrash(bool)
+    Changed { win: Win, w: f32, h: f32, focused: bool }
+    Export
+    Tick
+    Quit
+}
+
+/// Per-window state of an open note.
+pub struct Pane {
+    pub id: u64
+    pub ed: Editor
+    /// First visible row, and whether the view should move to keep the caret visible.
+    pub top: u64 = 0
+    pub follow: bool = true
+    pub palette: bool = false
+    pub drag: bool = false
+    /// Last always-on-top value given to the native window.
+    pub level: Option<bool> = .None
+}
+
+pub struct State {
+    pub lib: Library
+    pub panes: Vec<Pane> = []
+    pub list_open: bool = false
+    pub query: str = ""
+    pub show_trash: bool = false
+    /// Note waiting for a second click on "Delete forever".
+    pub confirm: u64 = 0
+    pub focus: Option<Win> = .None
+    pub status: str = ""
+    pub dirty: bool = false
+    pub now_s: i64 = 0
+    pub jobs: Vec<Job> = []
+}
+
+pub fn State.pane(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.panes.len() { if s.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn State.show(mut s: State, id: u64) {
+    let .Some(i) = s.lib.index(id) else { return }
+    if s.lib.notes[i].trashed { return }
+    if !s.lib.notes[i].open { s.lib.notes[i].open = true; s.dirty = true }
+    if s.pane(id) is .None {
+        s.panes.push(Pane { id, ed: Editor.from_text(s.lib.notes[i].text) })
+    }
+    s.jobs.push(.Raise(.Note(id)))
+    s.jobs.push(.Focus(id))
+}
+
+priv fn State.drop_pane(mut s: State, id: u64) {
+    let .Some(i) = s.pane(id) else { return }
+    let _ = try s.panes.remove(i)
+}
+
+/// Starts from a loaded library: reopens the notes that were open, or shows the list.
+pub fn State.start(move lib: Library, now_s: i64) -> State {
+    let s = State { lib: move lib, now_s }
+    let ids: Vec<u64> = []
+    for n in s.lib.notes { if n.open && !n.trashed { ids.push(n.id) } }
+    for id in ids { s.show(id) }
+    if ids.is_empty() { s.list_open = true }
+    s
+}
+
+priv fn State.new_note(mut s: State) {
+    let color: u64 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let near = false
+    if s.focus is .Some(.Note(from)) {
+        if s.lib.index(from) is .Some(i) {
+            color = s.lib.notes[i].color
+            x = s.lib.notes[i].x + 32.0
+            y = s.lib.notes[i].y + 32.0
+            near = s.lib.notes[i].placed
+        }
+    }
+    let id = s.lib.add(s.now_s, color)
+    if s.lib.index(id) is .Some(i) {
+        s.lib.notes[i].x = x
+        s.lib.notes[i].y = y
+        s.lib.notes[i].placed = near
+    }
+    s.dirty = true
+    s.show(id)
+}
+
+priv fn State.edit(mut s: State, id: u64, op: Op, top: u64) {
+    let .Some(p) = s.pane(id) else { return }
+    let .Some(n) = s.lib.index(id) else { return }
+    s.panes[p].top = top
+    s.panes[p].follow = !(op is .Tick(_))
+    s.panes[p].palette = false
+    if s.panes[p].ed.apply(op) {
+        s.lib.notes[n].text = s.panes[p].ed.text.clone()
+        s.lib.notes[n].edited_s = s.now_s
+        s.dirty = true
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if !(msg is .Purge(_) | .Tick | .Changed { .. }) { s.confirm = 0 }
+    match msg {
+        .New => s.new_note()
+        .Open(id) => s.show(id)
+        .CloseNote(id) => {
+            if s.lib.index(id) is .Some(i) {
+                // An empty note that is closed leaves nothing worth keeping.
+                if s.lib.notes[i].text.trim().is_empty() { s.lib.purge(id) } else { s.lib.notes[i].open = false }
+            }
+            s.drop_pane(id)
+            s.dirty = true
+        }
+        .OpenList => {
+            s.list_open = true
+            s.jobs.push(.Raise(.List))
+        }
+        .CloseList => s.list_open = false
+        .Edit { id, op, top } => s.edit(id, op, top)
+        .Scroll { id, top } => {
+            if s.pane(id) is .Some(p) {
+                s.panes[p].top = top
+                s.panes[p].follow = false
+            }
+        }
+        .Press { id, at, extend, top } => {
+            s.edit(id, .MoveTo { at, extend }, top)
+            if s.pane(id) is .Some(p) { s.panes[p].drag = true }
+        }
+        .Release(id) => { if s.pane(id) is .Some(p) { s.panes[p].drag = false } }
+        .Copy { id, cut } => {
+            let .Some(p) = s.pane(id) else { return }
+            if !s.panes[p].ed.has_selection() { return }
+            s.jobs.push(.Copy(s.panes[p].ed.selected().clone()))
+            let top = s.panes[p].top
+            if cut { s.edit(id, .Backspace, top) }
+        }
+        .Paste(id) => s.jobs.push(.Paste(id))
+        .Pasted { id, text } => {
+            if s.pane(id) is .Some(p) {
+                let top = s.panes[p].top
+                s.edit(id, .Insert(text.clone()), top)
+            }
+        }
+        .Palette(id) => {
+            if s.pane(id) is .Some(p) { s.panes[p].palette = !s.panes[p].palette }
+            s.jobs.push(.Focus(id))
+        }
+        .Color { id, color } => {
+            if s.lib.index(id) is .Some(i) { s.lib.notes[i].color = color % COLOR_COUNT; s.dirty = true }
+            if s.pane(id) is .Some(p) { s.panes[p].palette = false }
+            s.jobs.push(.Focus(id))
+        }
+        .OnTop(id) => {
+            if s.lib.index(id) is .Some(i) { s.lib.notes[i].on_top = !s.lib.notes[i].on_top; s.dirty = true }
+            s.jobs.push(.Focus(id))
+        }
+        .Trash(id) => {
+            s.lib.trash(id)
+            s.drop_pane(id)
+            s.dirty = true
+            // Never leave the user with no window right after a delete.
+            if s.panes.is_empty() { s.list_open = true }
+        }
+        .Restore(id) => {
+            s.lib.restore(id)
+            s.dirty = true
+        }
+        .Purge(id) => {
+            if s.confirm == id { s.lib.purge(id); s.confirm = 0; s.dirty = true } else { s.confirm = id }
+        }
+        .Query(q) => s.query = q.clone()
+        .ShowTrash(on) => s.show_trash = on
+        .Changed { win, w, h, focused } => {
+            if focused { s.focus = .Some(win) } else if s.focus == .Some(win) { s.focus = .None }
+            if win is .Note(id) && s.lib.index(id) is .Some(i) && w >= 50.0 && h >= 50.0 {
+                if s.lib.notes[i].w != w || s.lib.notes[i].h != h {
+                    s.lib.notes[i].w = w
+                    s.lib.notes[i].h = h
+                    s.dirty = true
+                }
+            }
+        }
+        .Export => s.jobs.push(.Export)
+        .Tick => {}
+        .Quit => cmds.quit()
+    }
+}

@@ -1,0 +1,61 @@
+/// Loading and saving. The library is one JSON file, replaced atomically, plus a backup of the
+/// last version that loaded correctly.
+namespace sticky_notes
+
+pub const FILE: str = "notes.json"
+pub const BACKUP: str = "notes.backup.json"
+pub const EXPORT: str = "notes-export.md"
+
+pub enum Loaded {
+    Fresh
+    Good(Library)
+    /// The main file was damaged; it was kept under `kept` and the backup was used if possible.
+    Recovered { lib: Library, kept: str }
+}
+
+priv fn read_library(path: str) -> Option<Library> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => return .None, e => fail e }
+    let lib = std.json.decode<Library>(text) catch { std.json.Bad { .. } => return .None }
+    // Never hand out an id that is already in use.
+    for n in lib.notes { if n.id >= lib.next_id { lib.next_id = n.id + 1 } }
+    .Some(lib)
+}
+
+/// Fails only when the folder can't be read or written; the caller must then not save over it.
+pub fn load(dir: str, now_s: i64) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let main = std.path.join(dir, FILE)
+    let backup = std.path.join(dir, BACKUP)
+    let have_main = std.sys.Fs.exists(main)?
+    if have_main {
+        if read_library(main)? is .Some(lib) {
+            save_to(backup, lib)?
+            return .Good(lib.clone())
+        }
+    }
+    let kept = ""
+    if have_main {
+        kept = "notes.damaged-${now_s}.json"
+        std.sys.Fs.rename(main, std.path.join(dir, kept))?
+    }
+    if std.sys.Fs.exists(backup)? {
+        if read_library(backup)? is .Some(lib) { return .Recovered { lib: lib.clone(), kept } }
+    }
+    if have_main { .Recovered { lib: Library {}, kept } } else { .Fresh }
+}
+
+priv fn save_to(path: str, lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode_pretty(lib)
+    std.sys.Fs.write_durable(path, text, .Stable)?
+}
+
+pub fn save(dir: str, lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_to(std.path.join(dir, FILE), lib)?
+}
+
+/// Writes every note to one Markdown file and returns its path.
+pub fn export(dir: str, lib: Library) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, EXPORT)
+    std.sys.Fs.write_durable(path, lib.to_markdown(), .Stable)?
+    path
+}

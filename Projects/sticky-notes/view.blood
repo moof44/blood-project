@@ -1,0 +1,466 @@
+/// What the windows look like, and which message each key or click sends.
+namespace sticky_notes
+
+priv struct Paper { bg: u32, bar: u32, ink: u32, dark: bool, name: str }
+
+priv fn paper(color: u64) -> Paper {
+    match color {
+        1 => Paper { bg: 0xE4F9E0, bar: 0xCBF1C4, ink: 0x1F1F1F, dark: false, name: "Green" }
+        2 => Paper { bg: 0xFFE4F1, bar: 0xFFCCE5, ink: 0x1F1F1F, dark: false, name: "Pink" }
+        3 => Paper { bg: 0xF2E6FF, bar: 0xE7CFFF, ink: 0x1F1F1F, dark: false, name: "Purple" }
+        4 => Paper { bg: 0xE2F1FF, bar: 0xCDE9FF, ink: 0x1F1F1F, dark: false, name: "Blue" }
+        5 => Paper { bg: 0xF3F2F1, bar: 0xE1DFDD, ink: 0x1F1F1F, dark: false, name: "Grey" }
+        6 => Paper { bg: 0x3A3A3A, bar: 0x4A4A4A, ink: 0xF5F5F5, dark: true, name: "Charcoal" }
+        _ => Paper { bg: 0xFFF7D1, bar: 0xFFEFA8, ink: 0x1F1F1F, dark: false, name: "Yellow" }
+    }
+}
+
+priv fn theme_of(p: Paper) -> ui.tokens.Theme { if p.dark { .Dark } else { .Light } }
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+const PAD: f32 = 14.0
+const BAR_H: f32 = 40.0
+const INDENT: f32 = 26.0
+const ROW_H: f32 = 22.0
+const HEADING_H: f32 = 30.0
+
+priv fn font_of(kind: LineKind) -> ui.Font {
+    if kind is .Heading { ui.Font.sized(19.0, ui.FACE_SEMIBOLD) } else { ui.Font.sized(15.0, ui.FACE_REGULAR) }
+}
+priv fn height_of(kind: LineKind) -> f32 { if kind is .Heading { HEADING_H } else { ROW_H } }
+priv fn indent_of(kind: LineKind) -> f32 { if kind is .Plain | .Heading { 0.0 } else { INDENT } }
+
+pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    if s.list_open {
+        sh.window_with(.List, "StickyPad", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size { w: 380.0, h: 560.0 }, min: .Some(ui.Size { w: 320.0, h: 300.0 }) }
+            theme: .Light
+        })
+        sh.on_close(.CloseList)
+        sh.on_change { i => Msg.Changed { win: .List, w: i.w, h: i.h, focused: i.focused } }
+    }
+    for p in s.panes {
+        let id = p.id
+        let .Some(ix) = s.lib.index(id) else { continue }
+        let n: view Note = s.lib.notes[ix]
+        let origin: Option<ui.app.Point> = if n.placed { .Some(ui.app.Point.new(n.x, n.y)) } else { .None }
+        sh.window_with(.Note(id), title_of(n.text), ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size { w: n.w, h: n.h }
+                initial_origin: origin
+                min: .Some(ui.Size { w: 270.0, h: 160.0 })
+            }
+            theme: theme_of(paper(n.color))
+        })
+        sh.on_close(.CloseNote(id))
+        sh.on_change { i => Msg.Changed { win: .Note(id), w: i.w, h: i.h, focused: i.focused } }
+    }
+    // Saves soon after a change; otherwise notices moved windows and a second launch.
+    sh.every("tick", std.time.millis(if s.dirty { 600 } else { 1000 }), .Tick)
+}
+
+pub fn draw(win: Win, s: State, mut v: ui.View<Msg>) {
+    match win {
+        .List => draw_list(s, mut v)
+        .Note(id) => draw_note(id, s, mut v)
+    }
+}
+
+priv fn go(id: u64, extend: bool, top: u64, at: u64) -> Option<Msg> {
+    .Some(.Edit { id, op: .MoveTo { at, extend }, top })
+}
+
+/// Keyboard commands inside a note. `up`, `down`, `home` and `end` are the caret's possible targets.
+priv fn key_msg(id: u64, ed: Editor, key: ui.KeyIn, m: ui.Mods, top: u64, up: u64, down: u64, home: u64, end: u64) -> Option<Msg> {
+    let ext = m.shift
+    match key {
+        .Space => .Some(.Edit { id, op: .Insert(" "), top })
+        .Tab => .Some(.Edit { id, op: .Insert("    "), top })
+        .Enter => if m.cmd { .Some(.Edit { id, op: .Tick(ed.caret), top }) } else { .Some(.Edit { id, op: .Enter, top }) }
+        .Backspace => .Some(.Edit { id, op: if m.cmd { .DeleteWord } else { .Backspace }, top })
+        .Delete => .Some(.Edit { id, op: .Delete, top })
+        .Left => if m.cmd { go(id, ext, top, word_left(ed.text, ed.caret)) }
+            else if ed.has_selection() && !ext { go(id, ext, top, ed.start()) } else { go(id, ext, top, left_of(ed.text, ed.caret)) }
+        .Right => if m.cmd { go(id, ext, top, word_right(ed.text, ed.caret)) }
+            else if ed.has_selection() && !ext { go(id, ext, top, ed.end()) } else { go(id, ext, top, right_of(ed.text, ed.caret)) }
+        .Up => go(id, ext, top, up)
+        .Down => go(id, ext, top, down)
+        .Home => go(id, ext, top, if m.cmd { 0 } else { home })
+        .End => go(id, ext, top, if m.cmd { ed.text.len() } else { end })
+        .Char { ch } => {
+            if !m.cmd { return .None }
+            match ch {
+                'a' => .Some(.Edit { id, op: .SelectAll, top })
+                'c' => .Some(.Copy { id, cut: false })
+                'x' => .Some(.Copy { id, cut: true })
+                'v' => .Some(.Paste(id))
+                'z' => .Some(.Edit { id, op: if m.shift { .Redo } else { .Undo }, top })
+                'y' => .Some(.Edit { id, op: .Redo, top })
+                'n' => .Some(.New)
+                'd' => .Some(.Trash(id))
+                'w' => .Some(.CloseNote(id))
+                'f' => .Some(.OpenList)
+                'p' => .Some(.OnTop(id))
+                'h' => .Some(.Edit { id, op: .Mark(.Heading), top })
+                't' => .Some(.Edit { id, op: .Mark(.Todo), top })
+                'l' | 'L' => if m.shift { .Some(.Edit { id, op: .Mark(.Bullet), top }) } else { .None }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn draw_note(id: u64, s: State, mut v: ui.View<Msg>) {
+    let .Some(pi) = s.pane(id) else { return }
+    let .Some(ni) = s.lib.index(id) else { return }
+    let p: view Pane = s.panes[pi]
+    let n: view Note = s.lib.notes[ni]
+    let pp = paper(n.color)
+    let theme = theme_of(pp)
+    let size = v.vp()
+    let palette_h: f32 = if p.palette { 44.0 } else { 0.0 }
+    let bg = v.style(ui.Style { bg: .Some(rgb(pp.bg)) })
+    v.col("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        editor(id, p, pp, size.w - PAD * 2.0, size.h - BAR_H - palette_h - 12.0, s.focus == .Some(.Note(id)), mut v)
+        if p.palette {
+            let ps = v.style(ui.Style { bg: .Some(rgb(pp.bar)), pad: ui.Insets.xy(12.0, 8.0) })
+            v.row("palette", ui.Box { h: .Fixed(palette_h), gap: 8.0, align: .Center, style: ps }) { mut v =>
+                for c in 0..COLOR_COUNT {
+                    let q = paper(c)
+                    let st = v.style(ui.Style {
+                        bg: .Some(rgb(q.bar))
+                        hover_bg: .Some(rgb(q.bg))
+                        radius: 14.0
+                        border_w: if c == n.color { 2.5 } else { 1.0 }
+                        border: .Some(ui.Color.from_rgb(pp.ink, if c == n.color { 0.9 } else { 0.3 }))
+                    })
+                    v.button_box(q.name, "", .Fixed(28.0), .Fixed(28.0), st, .Color { id, color: c })
+                    v.describe_label(q.name)
+                }
+            }
+        }
+        let bs = v.style(ui.Style { bg: .Some(rgb(pp.bar)), pad: ui.Insets.xy(8.0, 4.0) })
+        v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 2.0, align: .Center, style: bs }) { mut v =>
+            let top = p.top
+            ui.kit.icon_button(mut v, "new", "New note (Ctrl+N)", "plus", .Md, .Ghost, theme, .New)
+            ui.kit.icon_button(mut v, "todo", "Checklist (Ctrl+T)", "checkmark.circle", .Md, .Ghost, theme, .Edit { id, op: .Mark(.Todo), top })
+            ui.kit.icon_button(mut v, "bullet", "Bullets (Ctrl+Shift+L)", "text.alignleft", .Md, .Ghost, theme, .Edit { id, op: .Mark(.Bullet), top })
+            let sw = v.style(ui.Style {
+                bg: .Some(rgb(pp.bg)), hover_bg: .Some(ui.Color.from_rgb(pp.ink, 0.25))
+                radius: 9.0, border_w: 2.0, border: .Some(ui.Color.from_rgb(pp.ink, 0.75))
+            })
+            v.spacer("gap1", .Fixed(7.0), .Fixed(1.0))
+            v.button_box("color", "", .Fixed(18.0), .Fixed(18.0), sw, .Palette(id))
+            v.describe_label("Colour")
+            v.spacer("gap2", .Fixed(7.0), .Fixed(1.0))
+            ui.kit.icon_button(mut v, "pin", if n.on_top { "Stop keeping on top (Ctrl+P)" } else { "Keep on top (Ctrl+P)" },
+                if n.on_top { "pin.fill" } else { "pin" }, .Md, .Ghost, theme, .OnTop(id))
+            let (done, total) = progress_of(n.text)
+            let ct = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(pp.ink, 0.75)) })
+            v.text("progress", if total > 0 { "${done}/${total}" } else { "" }, ct)
+            v.space()
+            ui.kit.icon_button(mut v, "list", "All notes (Ctrl+F)", "line.3.horizontal", .Md, .Ghost, theme, .OpenList)
+            ui.kit.icon_button(mut v, "trash", "Move to trash (Ctrl+D)", "trash", .Md, .Ghost, theme, .Trash(id))
+        }
+    }
+}
+
+priv fn editor(id: u64, p: Pane, pp: Paper, w: f32, h: f32, focused: bool, mut v: ui.View<Msg>) {
+    let ed: view Editor = p.ed
+    let text: view str = ed.text
+    let advance = char_widths(text, mut v)
+    let rows = wrap(text, w, INDENT, { c, k => width_in(advance, c, k) })
+
+    // Which rows are visible: start from the stored one and move only as far as needed.
+    let cur = row_of(rows, ed.caret)
+    let top = if p.top >= rows.len() { rows.len() - 1 } else { p.top }
+    if p.follow {
+        if cur < top { top = cur }
+        while top < cur && height_between(rows, top, cur + 1) > h { top += 1 }
+    }
+    let last = top
+    while last < rows.len() && height_between(rows, top, last + 1) <= h { last += 1 }
+    if last == top { last = top + 1 }
+    // Don't scroll past the end when everything after the first row already fits.
+    let max_top = rows.len() - 1
+    while max_top > 0 && height_between(rows, max_top - 1, rows.len()) <= h { max_top -= 1 }
+
+    // Where the caret goes for keys that depend on the layout.
+    let caret_x = x_in(text, rows[cur], ed.caret, advance)
+    let up = if cur == 0 { 0 } else { below(text, rows, cur - 1, caret_x, advance) }
+    let down = if cur + 1 >= rows.len() { text.len() } else { below(text, rows, cur + 1, caret_x, advance) }
+    let home = rows[cur].from
+    let end = if ends_line(rows, cur) { rows[cur].to } else { left_of(text, rows[cur].to) }
+
+    // Real text can be slightly narrower than its characters added up; clicks correct for that.
+    let shrink: Vec<f32> = []
+    for r in top..last {
+        let sum = x_in(text, rows[r], rows[r].to, advance) - indent_of(rows[r].kind)
+        let real = span(text, rows[r].from, rows[r].to, font_of(rows[r].kind), mut v)
+        shrink.push(if sum > 0.0 && real > 0.0 { real / sum } else { 1.0 })
+    }
+
+    let ink = rgb(pp.ink)
+    let dim = ui.Color.from_rgb(pp.ink, 0.62)
+    let sel = ui.Color.from_rgb(if pp.dark { 0x6CB4FF } else { 0x0067C0 }, 0.28)
+    let box_st = v.style(ui.Style { pad: ui.Insets { left: PAD, top: 12.0, right: PAD, bottom: 0.0 } })
+    v.col("edit", ui.Box { h: .Fill, style: box_st }) { mut v =>
+        for r in top..last {
+            let row = rows[r]
+            let rh = height_of(row.kind)
+            let left = indent_of(row.kind)
+            let f = font_of(row.kind)
+            v.stack_ix(r, ui.Box { h: .Fixed(rh) }) { mut v =>
+                let a = if ed.start() > row.from { ed.start() } else { row.from }
+                let b = if ed.end() < row.to { ed.end() } else { row.to }
+                let newline = ed.has_selection() && ends_line(rows, r) && ed.start() <= row.to && ed.end() > row.to
+                if (ed.has_selection() && a < b) || newline {
+                    let x0 = left + span(text, row.from, a, f, mut v)
+                    let x1 = left + span(text, row.from, if b < a { a } else { b }, f, mut v) + if newline { 6.0 } else { 0.0 }
+                    let ss = v.style(ui.Style { bg: .Some(sel) })
+                    v.row("sel", ui.Box { h: .Fill }) { mut v =>
+                        v.spacer("x", .Fixed(x0), .Fill)
+                        v.rect("r", ui.Box { w: .Fixed(x1 - x0), h: .Fill, style: ss })
+                    }
+                }
+                if row.first && row.kind is .Bullet | .Todo | .Done { lead(row.kind, ink, dim, rgb(pp.bg), mut v) }
+                let tw = span(text, row.from, row.to, f, mut v)
+                let ts = v.style(ui.Style { font: f, color: .Some(if row.kind is .Done { dim } else { ink }) })
+                v.row("line", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                    v.spacer("x", .Fixed(left), .Fill)
+                    v.text_box("t", text[row.from..row.to], .Fixed(tw + 12.0), .Fixed(rh), ts)
+                }
+                if row.kind is .Done && tw > 0.0 {
+                    let ls = v.style(ui.Style { bg: .Some(dim) })
+                    v.row("strike", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                        v.spacer("x", .Fixed(left), .Fill)
+                        v.rect("r", ui.Box { w: .Fixed(tw), h: .Fixed(1.0), style: ls })
+                    }
+                }
+                if focused && r == cur {
+                    let cx = left + span(text, row.from, ed.caret, f, mut v)
+                    let cs = v.style(ui.Style { bg: .Some(ink) })
+                    v.row("caret", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                        v.spacer("x", .Fixed(cx), .Fill)
+                        v.rect("r", ui.Box { w: .Fixed(1.5), h: .Fixed(rh - 4.0), style: cs })
+                    }
+                }
+            }
+        }
+        if text.is_empty() {
+            let hs = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(dim) })
+            v.text("hint", "Write a note. Start a line with \"- \" for bullets or \"[ ] \" for a checklist.", hs)
+        }
+    }
+    v.describe_label("Note text")
+    v.describe(0, text)
+    let dragging = p.drag
+    v.on_input { move e =>
+        let r = top
+        let row_top: f32 = 12.0
+        while r + 1 < last && e.y >= row_top + height_of(rows[r].kind) {
+            row_top += height_of(rows[r].kind)
+            r += 1
+        }
+        let row = rows[r]
+        let x = e.x - PAD - indent_of(row.kind)
+        match e.kind {
+            .Text { text: t } => .Send(.Edit { id, op: .Insert(t.clone()), top })
+            .Key { key, .. } => match key_msg(id, ed, key, e.mods, top, up, down, home, end) {
+                .Some(m) => .Send(m.clone())
+                .None => .Pass
+            }
+            .Down { button, clicks } => {
+                if button != .Left {
+                    .Pass
+                } else if x < 0.0 && row.first && row.kind is .Todo | .Done {
+                    .Send(.Edit { id, op: .Tick(row.from), top })
+                } else {
+                    let at = offset_at(text, row, ends_line(rows, r), x / shrink[r - top], { c, k => width_in(advance, c, k) })
+                    if clicks == 2 { .Send(.Edit { id, op: .SelectWord(at), top }) }
+                    else { .Send(.Press { id, at, extend: e.mods.shift, top }) }
+                }
+            }
+            .Move => {
+                if dragging {
+                    let at = offset_at(text, row, ends_line(rows, r), x / shrink[r - top], { c, k => width_in(advance, c, k) })
+                    .Send(.Edit { id, op: .MoveTo { at, extend: true }, top })
+                } else { .Pass }
+            }
+            .Up { .. } | .Cancel => if dragging { .Send(.Release(id)) } else { .Pass }
+            .Wheel { dy, .. } => {
+                let down_to = if top + 3 > max_top { max_top } else { top + 3 }
+                let up_to: u64 = if top > 3 { top - 3 } else { 0 }
+                .Send(.Scroll { id, top: if dy > 0.0 { down_to } else { up_to } })
+            }
+            _ => .Pass
+        }
+    }
+}
+
+/// Character widths for one frame. Wrapping adds these up, so it needs one measurement per
+/// distinct character and not one per word.
+priv struct Widths { body: Map<u32, f32>, heading: Map<u32, f32> }
+
+priv fn char_widths(text: str, mut v: ui.View<Msg>) -> Widths {
+    let w = Widths { body: Map.new(), heading: Map.new() }
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let c: u32 = d.c
+        if c != 10 && !w.body.contains(c) {
+            let one: view str = text[i..i + d.len]
+            w.body.insert(c, v.measure_text(one, font_of(.Plain)))
+            w.heading.insert(c, v.measure_text(one, font_of(.Heading)))
+        }
+        i += d.len
+    }
+    w
+}
+
+priv fn width_in(w: Widths, c: u32, k: LineKind) -> f32 {
+    (if k is .Heading { w.heading.lookup(c) } else { w.body.lookup(c) }) ?? 8.0
+}
+
+/// Measured width of `text[from..to]`, or 0 when empty.
+priv fn span(text: str, from: u64, to: u64, f: ui.Font, mut v: ui.View<Msg>) -> f32 {
+    if to <= from { 0.0 } else { v.measure_text(text[from..to], f) }
+}
+
+/// Approximate x of an offset in a row, including the row's indent.
+priv fn x_in(text: str, row: Row, at: u64, w: Widths) -> f32 {
+    let x = indent_of(row.kind)
+    let i = row.from
+    while i < at && i < row.to {
+        let d = std.text.decode_char(text, i)
+        x += width_in(w, d.c, row.kind)
+        i += d.len
+    }
+    x
+}
+
+/// The offset in row `r` under the caret's x.
+priv fn below(text: str, rows: Vec<Row>, r: u64, x: f32, w: Widths) -> u64 {
+    offset_at(text, rows[r], ends_line(rows, r), x - indent_of(rows[r].kind), { c, k => width_in(w, c, k) })
+}
+
+priv fn ends_line(rows: Vec<Row>, r: u64) -> bool { r + 1 >= rows.len() || rows[r + 1].first }
+
+priv fn height_between(rows: Vec<Row>, a: u64, b: u64) -> f32 {
+    let h: f32 = 0.0
+    for i in a..b { h += height_of(rows[i].kind) }
+    h
+}
+
+/// The bullet or checkbox in front of a list row.
+priv fn lead(kind: LineKind, ink: ui.Color, dim: ui.Color, paper_bg: ui.Color, mut v: ui.View<Msg>) {
+    v.row("lead", ui.Box { h: .Fill, w: .Fixed(INDENT), align: .Center }) { mut v =>
+        if kind is .Bullet {
+            let st = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
+            v.spacer("x", .Fixed(7.0), .Fixed(1.0))
+            v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: st })
+        } else {
+            // Ticked: a filled box with a check mark. Unticked: an empty box.
+            let done = kind is .Done
+            let st = v.style(ui.Style {
+                bg: if done { .Some(dim) } else { .None }
+                radius: 3.0, border_w: 1.5, border: .Some(dim)
+            })
+            v.stack("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: st }) { mut v =>
+                if done { v.system_symbol("mark", "checkmark", 16.0, 11.0, ui.FACE_BOLD, ui.IconTint.Color { color: paper_bg }) }
+            }
+        }
+    }
+}
+
+priv fn draw_list(s: State, mut v: ui.View<Msg>) {
+    let ink: u32 = 0x1F1F1F
+    let bg = v.style(ui.Style { bg: .Some(rgb(0xF7F7F7)), pad: ui.Insets.all(14.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: bg }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+            let hs = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(rgb(ink)) })
+            v.text("title", if s.show_trash { "Trash" } else { "Sticky notes" }, hs)
+            v.space()
+            let ns = v.style(ui.Style {
+                bg: .Some(rgb(0x005FB8)), hover_bg: .Some(rgb(0x1A6FC0)), color: .Some(rgb(0xFFFFFF))
+                radius: 5.0, font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0)
+            })
+            v.button_box("new", "New note", .Fixed(82.0), .Fixed(28.0), ns, .New)
+        }
+        let fs = v.style(ui.Style {
+            bg: .Some(rgb(0xFFFFFF)), radius: 6.0, border_w: 1.0, border: .Some(rgb(0xC8C8C8))
+            pad: ui.Insets.xy(10.0, 6.0), color: .Some(rgb(ink)), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        })
+        v.field("search", "Search notes or #tags", s.query, ui.FieldSpec { style: fs }) { move q => .Query(q) }
+        let tags = s.lib.tags()
+        if !tags.is_empty() && !s.show_trash {
+            v.row("tags", ui.Box { h: .Fixed(26.0), gap: 6.0 }) { mut v =>
+                let used: f32 = 0.0
+                for t in tags {
+                    let f = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    let w = v.measure_text(t, f) + 20.0
+                    if used + w > v.vp().w - 28.0 { break }
+                    used += w + 6.0
+                    let on = s.query == t
+                    let ts = v.style(ui.Style {
+                        font: f, radius: 13.0, pad: ui.Insets.xy(10.0, 4.0)
+                        bg: .Some(rgb(if on { 0x005FB8 } else { 0xE3E8EE }))
+                        color: .Some(rgb(if on { 0xFFFFFF } else { 0x23364A }))
+                    })
+                    v.button_box(t, t, .Fixed(w), .Fixed(26.0), ts, .Query(if on { "" } else { t.clone() }))
+                }
+            }
+        }
+        let shown = s.lib.listed(s.query, s.show_trash)
+        v.scroll("notes", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            if shown.is_empty() {
+                let es = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb(0x5C5C5C)) })
+                v.text("empty", if !s.query.is_empty() { "No notes match." } else if s.show_trash { "The trash is empty." } else { "No notes yet." }, es)
+            }
+            for i in shown { card(s.lib.notes[i], s, mut v) }
+        }
+        if !s.status.is_empty() {
+            let ss = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5C5C5C)) })
+            v.text("status", s.status, ss)
+            v.describe_live_polite()
+        }
+        v.row("foot", ui.Box { h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+            let quiet = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+            ui.kit.button(mut v, "trash", if s.show_trash { "Back to notes" } else { "Trash" }, quiet, .Light, .ShowTrash(!s.show_trash))
+            ui.kit.button(mut v, "export", "Export", quiet, .Light, .Export)
+            v.space()
+            ui.kit.button(mut v, "quit", "Quit", quiet, .Light, .Quit)
+        }
+    }
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
+}
+
+priv fn card(n: Note, s: State, mut v: ui.View<Msg>) {
+    let pp = paper(n.color)
+    let cs = v.style(ui.Style {
+        bg: .Some(rgb(pp.bg)), radius: 8.0, pad: ui.Insets.all(12.0)
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(pp.ink, 0.12))
+        hover_border: .Some(ui.Color.from_rgb(pp.ink, 0.45))
+    })
+    v.col_ix(n.id, ui.Box { gap: 4.0, style: cs }) { mut v =>
+        if !n.trashed { v.on_click(.Open(n.id)) }
+        let ts = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(pp.ink)) })
+        let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(pp.ink, 0.72)) })
+        v.text_box("title", title_of(n.text), .Fill, .Fixed(21.0), ts)
+        let more = preview_of(n.text)
+        if !more.is_empty() { v.text_box("more", more, .Fill, .Fixed(18.0), small) }
+        let (done, total) = progress_of(n.text)
+        let meta = ago(s.now_s, n.edited_s)
+        if total > 0 { meta.push("  ·  ${done}/${total} done") }
+        if n.on_top { meta.push("  ·  on top") }
+        v.text("meta", meta, small)
+        if n.trashed {
+            v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+                ui.kit.button(mut v, "restore", "Restore", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme_of(pp), .Restore(n.id))
+                ui.kit.button(mut v, "purge", if s.confirm == n.id { "Click again to delete" } else { "Delete forever" },
+                    ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme_of(pp), .Purge(n.id))
+            }
+        }
+    }
+}

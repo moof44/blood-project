@@ -1,0 +1,3 @@
+# Claims say who is working right now, so they are not history.
+ai-chat/claims/*
+!ai-chat/claims/README.md

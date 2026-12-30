@@ -1,0 +1,193 @@
+/// Notes and the operations on a collection of them. Pure: no files, no windows.
+namespace sticky_notes
+
+/// One note. Text is Markdown-like: `# `, `- `, `[ ] ` and `[x] ` at a line start have meaning.
+@derive(std.Json, Eq)
+pub struct Note {
+    pub id: u64 = 0
+    pub text: str = ""
+    pub color: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// False until the window has been placed once, so (0, 0) is not mistaken for a saved spot.
+    pub placed: bool = false
+    pub w: f32 = 300.0
+    pub h: f32 = 300.0
+    pub open: bool = true
+    pub on_top: bool = false
+    pub trashed: bool = false
+    pub created_s: i64 = 0
+    pub edited_s: i64 = 0
+}
+
+/// Everything saved to disk. `version` lets later releases recognise old files.
+@derive(std.Json, Eq)
+pub struct Library {
+    pub version: u64 = 1
+    pub next_id: u64 = 1
+    pub notes: Vec<Note> = []
+}
+
+pub const COLOR_COUNT: u64 = 7
+
+/// Adds an empty open note and returns its id.
+pub fn Library.add(mut lib: Library, now_s: i64, color: u64) -> u64 {
+    let id = lib.next_id
+    lib.next_id += 1
+    lib.notes.push(Note { id, color: color % COLOR_COUNT, created_s: now_s, edited_s: now_s })
+    id
+}
+
+pub fn Library.index(lib: Library, id: u64) -> Option<u64> {
+    for i in 0..lib.notes.len() {
+        if lib.notes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Moves a note to the trash and closes it. Empty notes are removed at once: nothing is lost.
+pub fn Library.trash(mut lib: Library, id: u64) {
+    let .Some(i) = lib.index(id) else { return }
+    if lib.notes[i].text.trim().is_empty() {
+        lib.purge(id)
+    } else {
+        lib.notes[i].trashed = true
+        lib.notes[i].open = false
+    }
+}
+
+pub fn Library.restore(mut lib: Library, id: u64) {
+    let .Some(i) = lib.index(id) else { return }
+    lib.notes[i].trashed = false
+}
+
+/// Permanently removes one note.
+pub fn Library.purge(mut lib: Library, id: u64) {
+    let keep: Vec<Note> = []
+    for n in lib.notes { if n.id != id { keep.push(n.clone()) } }
+    lib.notes = move keep
+}
+
+/// First non-empty line without its marker, for window titles and the list.
+pub fn title_of(text: str) -> str {
+    for line in text.lines() {
+        let m = marker(line)
+        let rest = line[m.len..line.len()].trim()
+        if !rest.is_empty() { return rest }
+    }
+    "New note"
+}
+
+/// Text after the title, on one line, for the list preview.
+pub fn preview_of(text: str) -> str {
+    let out = ""
+    let seen = false
+    for line in text.lines() {
+        let m = marker(line)
+        let rest = line[m.len..line.len()].trim()
+        if rest.is_empty() { continue }
+        if !seen { seen = true; continue }
+        if !out.is_empty() { out.push("  ") }
+        out.push(rest)
+        if out.len() > 160 { break }
+    }
+    out
+}
+
+/// Finished and total checklist items.
+pub fn progress_of(text: str) -> (u64, u64) {
+    let done: u64 = 0
+    let total: u64 = 0
+    for line in text.lines() {
+        match marker(line).kind {
+            .Done => { done += 1; total += 1 }
+            .Todo => total += 1
+            _ => {}
+        }
+    }
+    (done, total)
+}
+
+priv fn is_tag_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b >= 128
+}
+
+/// Adds the lowercase `#tags` in `text` to `into`, without repeats. `# Heading` is not a tag.
+pub fn collect_tags(text: str, mut into: Vec<str>) {
+    let i: u64 = 0
+    while i < text.len() {
+        let starts = text.byte(i) == '#' && (i == 0 || !is_tag_byte(text.byte(i - 1)))
+        if !starts { i += 1; continue }
+        let end = i + 1
+        while end < text.len() && is_tag_byte(text.byte(end)) { end += 1 }
+        if end > i + 1 {
+            let tag = std.text.ascii_lower_str(text[i..end].clone())
+            if !into.contains(tag) { into.push(move tag) }
+        }
+        i = end
+    }
+}
+
+/// Every word must appear somewhere in the note; `#word` must be a whole tag.
+pub fn matches(text: str, query: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    let tags: Vec<str> = []
+    collect_tags(text, mut tags)
+    for word in std.text.ascii_lower_str(query).split(" ") {
+        if word.is_empty() || word == "#" { continue }
+        let hit = if word.starts_with("#") { tags.contains(word) } else { low.contains(word) }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Indexes of the notes to list, most recently edited first.
+pub fn Library.listed(lib: Library, query: str, trash: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..lib.notes.len() {
+        if lib.notes[i].trashed == trash && matches(lib.notes[i].text, query) { out.push(i) }
+    }
+    // Insertion sort: stable, and the list is small.
+    for a in 1..out.len() {
+        let b = a
+        while b > 0 && lib.notes[out[b]].edited_s > lib.notes[out[b - 1]].edited_s {
+            let t = out[b]
+            out[b] = out[b - 1]
+            out[b - 1] = t
+            b -= 1
+        }
+    }
+    out
+}
+
+/// Tags used by notes outside the trash.
+pub fn Library.tags(lib: Library) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in lib.notes { if !n.trashed { collect_tags(n.text, mut out) } }
+    out.sort()
+    out
+}
+
+pub fn ago(now_s: i64, then_s: i64) -> str {
+    let d = now_s - then_s
+    if d < 60 { return "just now" }
+    if d < 3600 { return "${d / 60} min ago" }
+    if d < 86400 { return "${d / 3600} h ago" }
+    let days = d / 86400
+    if days == 1 { "yesterday" } else { "${days} days ago" }
+}
+
+/// All notes outside the trash as one Markdown document.
+pub fn Library.to_markdown(lib: Library) -> str {
+    let out = "# Sticky notes\n"
+    for i in lib.listed("", false) {
+        out.push("\n---\n\n")
+        for line in lib.notes[i].text.lines() {
+            let m = marker(line)
+            if m.kind is .Todo | .Done { out.push("- ") }
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}

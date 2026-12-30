@@ -1,0 +1,197 @@
+namespace sticky_notes
+
+priv fn typed(ops: Vec<Op>) -> Editor {
+    let e = Editor {}
+    for op in ops { let _ = e.apply(op) }
+    e
+}
+
+priv fn ed(text: str, caret: u64) -> Editor { Editor { text: text.clone(), caret, anchor: caret } }
+
+test "typing, enter and lists" {
+    let e = typed([.Insert("- milk"), .Enter, .Insert("eggs"), .Enter])
+    assert e.text == "- milk\n- eggs\n- "
+    let _ = e.apply(.Enter)
+    assert e.text == "- milk\n- eggs\n"
+    assert e.caret == e.text.len()
+    let t = typed([.Insert("[x] a"), .Enter])
+    assert t.text == "[x] a\n[ ] "
+}
+
+test "backspace removes the marker, then joins lines" {
+    let e = ed("one\n- two", 6)
+    let _ = e.apply(.Backspace)
+    assert e.text == "one\ntwo" && e.caret == 4
+    let _ = e.apply(.Backspace)
+    assert e.text == "onetwo" && e.caret == 3
+    let z = ed("", 0)
+    assert !z.apply(.Backspace)
+}
+
+test "delete at a line end joins the next line without its marker" {
+    let e = ed("one\n[ ] two", 3)
+    let _ = e.apply(.Delete)
+    assert e.text == "onetwo"
+    let z = ed("x", 1)
+    assert !z.apply(.Delete)
+}
+
+test "multi-byte characters stay whole" {
+    let e = typed([.Insert("a\u{00E9}\u{1F600}")])
+    assert left_of(e.text, e.caret) == 3
+    let _ = e.apply(.Backspace)
+    assert e.text == "a\u{00E9}"
+    let _ = e.apply(.Backspace)
+    assert e.text == "a"
+}
+
+test "undo groups typed letters by word and redo returns them" {
+    let e = typed([.Insert("h"), .Insert("i"), .Insert(" "), .Insert("y"), .Insert("o")])
+    let _ = e.apply(.Undo)
+    assert e.text == "hi "
+    let _ = e.apply(.Undo)
+    assert e.text == "hi"
+    let _ = e.apply(.Undo)
+    assert e.text == ""
+    assert !e.apply(.Undo)
+    let _ = e.apply(.Redo)
+    let _ = e.apply(.Redo)
+    let _ = e.apply(.Redo)
+    assert e.text == "hi yo"
+}
+
+test "marking toggles and keeps ticked items ticked" {
+    let e = Editor { text: "a\n[x] b", caret: 7, anchor: 0 }
+    let _ = e.apply(.Mark(.Todo))
+    assert e.text == "[ ] a\n[x] b"
+    let _ = e.apply(.Mark(.Todo))
+    assert e.text == "a\nb"
+    let one = ed("abc", 1)
+    let _ = one.apply(.Mark(.Bullet))
+    assert one.text == "- abc" && one.caret == 3
+}
+
+test "ticking only affects checklist lines" {
+    let e = ed("[ ] a\nb", 0)
+    assert e.apply(.Tick(0)) && e.text == "[x] a\nb"
+    assert e.apply(.Tick(0)) && e.text == "[ ] a\nb"
+    assert !e.apply(.Tick(6))
+}
+
+test "caret never lands inside a hidden marker" {
+    let text = "ab\n[ ] cd"
+    assert snap(text, 4) == 7
+    assert right_of(text, 2) == 7
+    assert left_of(text, 7) == 2
+    assert left_of("- x", 2) == 2
+    assert word_left("- foo bar", 9) == 6
+}
+
+priv fn ten(_c: u32, _k: LineKind) -> f32 { 10.0 }
+
+test "wrap breaks at spaces and splits long words" {
+    let rows = wrap("aaa bbb\n\nabcdefgh", 50.0, 20.0, ten)
+    assert rows.len() == 5
+    assert rows[0].from == 0 && rows[0].to == 4 && rows[1].from == 4 && rows[1].to == 7
+    assert rows[2].from == 8 && rows[2].to == 8
+    assert rows[3].from == 9 && rows[3].to == 14 && rows[4].to == 17 && !rows[4].first
+    assert row_of(rows, 4) == 1 && row_of(rows, 3) == 0 && row_of(rows, 8) == 2
+    assert offset_at("aaa bbb", rows[1], true, 14.0, ten) == 5
+    assert offset_at("aaa bbb", rows[1], true, 99.0, ten) == 7
+    assert offset_at("aaa bbb", rows[0], false, 99.0, ten) == 3
+}
+
+test "random edits keep the caret valid and undo restores the start" (seed: u64, mut random: std.Tape) {
+    let e = Editor.from_text("- one\n[ ] tw\u{00E9}\n# three")
+    let before = e.text.clone()
+    let changes: u64 = 0
+    for _i in 0..40u64 {
+        let at = random.pick(e.text.len() + 2)
+        let op: Op = match random.pick(10) {
+            0 => .Insert("x")
+            1 => .Insert("- \u{1F600}\nq")
+            2 => .Enter
+            3 => .Backspace
+            4 => .Delete
+            5 => .MoveTo { at, extend: false }
+            6 => .MoveTo { at, extend: true }
+            7 => .Mark(.Todo)
+            8 => .DeleteWord
+            _ => .Mark(.Bullet)
+        }
+        if e.apply(op) { changes += 1 }
+        assert e.caret <= e.text.len() && e.anchor <= e.text.len()
+        assert e.text.is_char_boundary(e.caret) && e.text.is_char_boundary(e.anchor)
+        let rows = wrap(e.text, 60.0, 20.0, ten)
+        assert rows[rows.len() - 1].to == e.text.len()
+    }
+    for _i in 0..changes { let _ = e.apply(.Undo) }
+    assert e.text == before
+}
+
+test "titles, previews, tags, progress and search" {
+    let text = "\n# Shopping\n[x] milk #Home\n[ ] eggs"
+    assert title_of(text) == "Shopping"
+    assert title_of("  ") == "New note"
+    assert preview_of(text) == "milk #Home  eggs"
+    assert progress_of(text) == (1, 2)
+    let tags: Vec<str> = []
+    collect_tags(text, mut tags)
+    assert tags.len() == 1 && tags[0] == "#home"
+    assert matches(text, "EGGS milk") && matches(text, "#home") && !matches(text, "#ho") && !matches(text, "tea")
+}
+
+test "trash keeps text, drops empty notes, and restore brings it back" {
+    let lib = Library {}
+    let a = lib.add(10, 0)
+    let b = lib.add(20, 1)
+    assert a != b
+    lib.notes[0].text = "keep me"
+    lib.trash(a)
+    lib.trash(b)
+    assert lib.notes.len() == 1 && lib.notes[0].trashed && !lib.notes[0].open
+    assert lib.listed("", false).len() == 0 && lib.listed("", true).len() == 1
+    lib.restore(a)
+    assert lib.listed("keep", false).len() == 1
+    assert lib.add(30, 0) == 3
+}
+
+test "list is newest first" {
+    let lib = Library {}
+    for t in [5i64, 9, 7] { let _ = lib.add(t, 0) }
+    let order = lib.listed("", false)
+    assert order[0] == 1 && order[1] == 2 && order[2] == 0
+}
+
+test "save and load round trip" {
+    provide { std.sys.MemFs } {
+        assert load("data", 1)? is .Fresh
+        let lib = Library {}
+        let _ = lib.add(5, 2)
+        lib.notes[0].text = "quote \" and\nline \u{1F600}"
+        lib.notes[0].x = -120.5
+        save("data", lib)?
+        let .Good(back) = load("data", 2)? else { assert false; return }
+        assert back == lib
+    }
+}
+
+test "a damaged file is kept and the backup is used" {
+    provide { std.sys.MemFs } {
+        let lib = Library {}
+        let _ = lib.add(5, 2)
+        lib.notes[0].text = "precious"
+        std.sys.Fs.make_dir_all("data")?
+        save("data", lib)?
+        assert load("data", 1)? is .Good(_)
+        std.sys.write_text("data/notes.json", "{ broken")?
+        let .Recovered { lib: back, kept } = load("data", 77)? else { assert false; return }
+        assert back.notes[0].text == "precious"
+        assert std.sys.Fs.read_text(std.path.join("data", kept))? == "{ broken"
+    }
+}
+
+test "files from other versions still load" {
+    let lib = std.json.decode<Library>("{\"notes\":[{\"id\":4,\"text\":\"hi\",\"future\":true}]}")?
+    assert lib.notes[0].text == "hi" && lib.notes[0].w == 300.0
+}

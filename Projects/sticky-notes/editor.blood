@@ -1,0 +1,376 @@
+/// A small multi-line text editor. Pure: it knows nothing about windows or fonts.
+namespace sticky_notes
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Plain, Heading, Bullet, Todo, Done }
+
+/// A line's kind and the byte length of the marker that says so.
+@derive(Copy, Eq)
+pub struct Marker { pub kind: LineKind, pub len: u64 }
+
+pub fn marker(line: str) -> Marker {
+    if line.starts_with("# ") { return Marker { kind: .Heading, len: 2 } }
+    if line.starts_with("- ") { return Marker { kind: .Bullet, len: 2 } }
+    if line.starts_with("[ ] ") { return Marker { kind: .Todo, len: 4 } }
+    if line.starts_with("[x] ") { return Marker { kind: .Done, len: 4 } }
+    Marker { kind: .Plain, len: 0 }
+}
+
+priv fn prefix_of(kind: LineKind) -> str {
+    match kind {
+        .Plain => ""
+        .Heading => "# "
+        .Bullet => "- "
+        .Todo => "[ ] "
+        .Done => "[x] "
+    }
+}
+
+pub struct Snapshot { pub text: str, pub caret: u64, pub anchor: u64 }
+
+pub const UNDO_LIMIT: u64 = 200
+
+pub struct Editor {
+    pub text: str = ""
+    /// Byte offsets into `text`, always on character boundaries. Equal when nothing is selected.
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    pub undo: Vec<Snapshot> = []
+    pub redo: Vec<Snapshot> = []
+    /// True while typed characters join the previous undo step.
+    pub typing: bool = false
+}
+
+@derive(Eq)
+pub enum Op {
+    Insert(str)
+    Enter
+    Backspace
+    Delete
+    DeleteWord
+    MoveTo { at: u64, extend: bool }
+    SelectWord(u64)
+    SelectAll
+    /// Turn the selected lines into this kind, or back to plain if they already are.
+    Mark(LineKind)
+    /// Tick or untick the checklist item on the line starting here.
+    Tick(u64)
+    Undo
+    Redo
+}
+
+pub fn Editor.from_text(text: str) -> Editor {
+    Editor { text: text.clone(), caret: text.len(), anchor: text.len() }
+}
+
+pub fn Editor.start(e: Editor) -> u64 { if e.caret < e.anchor { e.caret } else { e.anchor } }
+pub fn Editor.end(e: Editor) -> u64 { if e.caret > e.anchor { e.caret } else { e.anchor } }
+pub fn Editor.has_selection(e: Editor) -> bool { e.caret != e.anchor }
+pub fn Editor.selected(e: Editor) -> str { e.text[e.start()..e.end()] }
+
+pub fn line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+pub fn line_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// Where a line's visible text begins, after its marker.
+pub fn content_start(text: str, at: u64) -> u64 {
+    let s = line_start(text, at)
+    s + marker(text[s..line_end(text, at)]).len
+}
+
+/// Offsets inside a hidden marker move to the start of the visible text.
+pub fn snap(text: str, at: u64) -> u64 {
+    let b = std.text.floor_char_boundary(text, if at > text.len() { text.len() } else { at })
+    let c = content_start(text, b)
+    if b < c { c } else { b }
+}
+
+pub fn left_of(text: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let c = content_start(text, at)
+    // At the start of the visible text, step over the marker to the previous line.
+    if at <= c {
+        let s = line_start(text, at)
+        return if s == 0 { at } else { s - 1 }
+    }
+    std.text.floor_char_boundary(text, at - 1)
+}
+
+pub fn right_of(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    snap(text, at + std.text.decode_char(text, at).len)
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+pub fn word_left(text: str, at: u64) -> u64 {
+    let c = content_start(text, at)
+    if at <= c { return left_of(text, at) }
+    let i = at
+    while i > c && is_space(text.byte(i - 1)) { i -= 1 }
+    while i > c && !is_space(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+pub fn word_right(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !is_space(text.byte(i)) { i += 1 }
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    snap(text, i)
+}
+
+priv fn Editor.remember(mut e: Editor, typing: bool) {
+    if !(typing && e.typing) {
+        if e.undo.len() >= UNDO_LIMIT { let _ = try e.undo.remove(0) }
+        e.undo.push(Snapshot { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+    }
+    e.typing = typing
+    e.redo = []
+}
+
+priv fn Editor.splice(mut e: Editor, from: u64, to: u64, with: str) {
+    let out = e.text[0..from].clone()
+    out.push(with)
+    out.push(e.text[to..e.text.len()])
+    e.text = move out
+}
+
+priv fn Editor.put(mut e: Editor, from: u64, to: u64, with: str) {
+    e.splice(from, to, with)
+    e.caret = snap(e.text, from + with.len())
+    e.anchor = e.caret
+}
+
+priv fn Editor.enter(mut e: Editor) {
+    let s = line_start(e.text, e.caret)
+    let end = line_end(e.text, e.caret)
+    let m = marker(e.text[s..end])
+    e.remember(false)
+    // Enter on an empty list item ends the list.
+    if !e.has_selection() && m.len > 0 && s + m.len == end {
+        e.put(s, end, "")
+        return
+    }
+    let next = match m.kind {
+        .Bullet => "\n- "
+        .Todo | .Done => "\n[ ] "
+        _ => "\n"
+    }
+    let from = e.start()
+    let to = e.end()
+    e.put(from, to, next)
+}
+
+priv fn Editor.mark(mut e: Editor, kind: LineKind) {
+    e.remember(false)
+    let first = line_start(e.text, e.start())
+    let last = line_end(e.text, e.end())
+    let block = e.text[first..last].clone()
+    let all = true
+    for line in block.split("\n") {
+        let k = marker(line).kind
+        if !(k == kind || (kind is .Todo && k is .Done)) { all = false }
+    }
+    let prefix = if all { "" } else { prefix_of(kind) }
+    let out = ""
+    let first_line = true
+    for line in block.split("\n") {
+        if !first_line { out.push("\n") }
+        first_line = false
+        let m = marker(line)
+        let keep = !all && kind is .Todo && m.kind is .Done
+        out.push(if keep { "[x] " } else { prefix })
+        out.push(line[m.len..line.len()])
+    }
+    // Keep the caret the same distance from the end of the edited block.
+    let tail = last - e.end()
+    let multi = e.has_selection()
+    let new_end = first + out.len()
+    e.splice(first, last, out)
+    e.caret = snap(e.text, new_end - tail)
+    e.anchor = if multi { snap(e.text, first) } else { e.caret }
+}
+
+/// Applies one operation. Returns true when the text changed.
+pub fn Editor.apply(mut e: Editor, op: Op) -> bool {
+    let from = e.start()
+    let to = e.end()
+    match op {
+        .Insert(raw) => {
+            let s = raw.replace("\r\n", "\n").replace("\r", "\n")
+            if s.is_empty() { return false }
+            // A word is one undo step.
+            e.remember(!e.has_selection() && s.len() <= 4 && s != " " && s != "\n")
+            e.put(from, to, s)
+        }
+        .Enter => e.enter()
+        .Backspace => {
+            if e.has_selection() {
+                e.remember(false)
+                e.put(from, to, "")
+                return true
+            }
+            let s = line_start(e.text, e.caret)
+            let c = content_start(e.text, e.caret)
+            if c > s && e.caret <= c {
+                // First remove the bullet or checkbox, then join lines on the next press.
+                e.remember(false)
+                e.put(s, c, "")
+                return true
+            }
+            if e.caret == 0 { return false }
+            let at = std.text.floor_char_boundary(e.text, e.caret - 1)
+            e.remember(false)
+            e.put(at, to, "")
+        }
+        .Delete => {
+            if !e.has_selection() && e.caret >= e.text.len() { return false }
+            e.remember(false)
+            // Joining the next line drops its marker too: right_of skips it.
+            let end = if e.has_selection() { to } else { right_of(e.text, e.caret) }
+            e.put(from, end, "")
+        }
+        .DeleteWord => {
+            if e.has_selection() { return e.apply(.Backspace) }
+            let at = word_left(e.text, e.caret)
+            if e.caret <= content_start(e.text, e.caret) { return e.apply(.Backspace) }
+            e.remember(false)
+            e.put(at, to, "")
+        }
+        .MoveTo { at, extend } => {
+            e.typing = false
+            e.caret = snap(e.text, at)
+            if !extend { e.anchor = e.caret }
+            return false
+        }
+        .SelectWord(at) => {
+            e.typing = false
+            let a = snap(e.text, at)
+            let b = a
+            let c = content_start(e.text, a)
+            while a > c && !is_space(e.text.byte(a - 1)) { a -= 1 }
+            while b < e.text.len() && !is_space(e.text.byte(b)) { b += 1 }
+            e.anchor = a
+            e.caret = b
+            return false
+        }
+        .SelectAll => {
+            e.typing = false
+            e.anchor = snap(e.text, 0)
+            e.caret = e.text.len()
+            return false
+        }
+        .Mark(kind) => e.mark(kind)
+        .Tick(at) => {
+            let s = line_start(e.text, at)
+            let m = marker(e.text[s..line_end(e.text, at)])
+            let with = match m.kind {
+                .Todo => "[x] "
+                .Done => "[ ] "
+                _ => return false
+            }
+            e.remember(false)
+            e.splice(s, s + 4, with)
+        }
+        .Undo => {
+            let .Ok(old) = try e.undo.pop() else { return false }
+            e.redo.push(Snapshot { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+            e.text = old.text.clone()
+            e.caret = old.caret
+            e.anchor = old.anchor
+            e.typing = false
+        }
+        .Redo => {
+            let .Ok(next) = try e.redo.pop() else { return false }
+            e.undo.push(Snapshot { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+            e.text = next.text.clone()
+            e.caret = next.caret
+            e.anchor = next.anchor
+            e.typing = false
+        }
+    }
+    true
+}
+
+/// One visual row after wrapping. `[from, to)` are byte offsets into the text.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub from: u64
+    pub to: u64
+    pub kind: LineKind
+    /// First row of its line, which shows the bullet or checkbox.
+    pub first: bool
+}
+
+/// Splits text into rows no wider than `width`, breaking at spaces where possible.
+/// `advance` gives the width of one character in a line of the given kind.
+pub fn wrap(text: str, width: f32, indent: f32, advance: (u32, LineKind) -> f32) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let at: u64 = 0
+    loop {
+        let end = line_end(text, at)
+        let m = marker(text[at..end])
+        let room = if m.kind is .Plain | .Heading { width } else { width - indent }
+        let from = at + m.len
+        let i = from
+        let brk = from
+        let first = true
+        let x: f32 = 0.0
+        let brk_x: f32 = 0.0
+        while i < end {
+            let d = std.text.decode_char(text, i)
+            let c: u32 = d.c
+            let w = advance(c, m.kind)
+            // Trailing spaces may hang past the edge.
+            if x + w > room && i > from && c != 32 {
+                let cut = if brk > from { brk } else { i }
+                let used = if brk > from { brk_x } else { x }
+                rows.push(Row { from, to: cut, kind: m.kind, first })
+                first = false
+                from = cut
+                brk = cut
+                x -= used
+                brk_x = 0.0
+            }
+            x += w
+            i += d.len
+            if c == 32 { brk = i; brk_x = x }
+        }
+        rows.push(Row { from, to: end, kind: m.kind, first })
+        if end >= text.len() { break }
+        at = end + 1
+    }
+    rows
+}
+
+/// The row holding `at`. At a wrap point the caret belongs to the later row.
+pub fn row_of(rows: Vec<Row>, at: u64) -> u64 {
+    let hit: u64 = 0
+    for i in 0..rows.len() { if rows[i].from <= at { hit = i } }
+    hit
+}
+
+/// The offset in `row` whose left edge is nearest to `x`.
+pub fn offset_at(text: str, row: Row, last_of_line: bool, x: f32, advance: (u32, LineKind) -> f32) -> u64 {
+    let i = row.from
+    let at: f32 = 0.0
+    let best = i
+    while i < row.to {
+        let d = std.text.decode_char(text, i)
+        let w = advance(d.c, row.kind)
+        if x < at + w * 0.5 { return i }
+        at += w
+        best = i
+        i += d.len
+    }
+    // The end of a wrapped row is the start of the next one, so stop one character short.
+    if last_of_line { row.to } else { best }
+}
