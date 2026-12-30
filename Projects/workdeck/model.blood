@@ -1,0 +1,268 @@
+/// Pure domain model for WorkDeck v1 (and v2-ready port/script metadata).
+namespace workdeck
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Ecosystem {
+    Trading
+    Epicenter
+    Platform
+    Blood
+    Other
+}
+
+pub fn Ecosystem.label(e: Ecosystem) -> str {
+    match e {
+        .Trading => "Trading"
+        .Epicenter => "Epicenter"
+        .Platform => "Platform"
+        .Blood => "Blood"
+        .Other => "Other"
+    }
+}
+
+pub fn parse_ecosystem(s: str) -> Option<Ecosystem> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "trading" => .Some(.Trading)
+        "epicenter" => .Some(.Epicenter)
+        "platform" => .Some(.Platform)
+        "blood" => .Some(.Blood)
+        "other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProjectState {
+    Active
+    Archived
+    Empty
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RepoKind {
+    GitRepo
+    Worktree
+    NoGit
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RiskLevel {
+    Ok
+    Warn
+    Critical
+}
+
+pub fn RiskLevel.rank(r: RiskLevel) -> u64 {
+    match r {
+        .Ok => 0
+        .Warn => 1
+        .Critical => 2
+    }
+}
+
+pub fn RiskLevel.label(r: RiskLevel) -> str {
+    match r {
+        .Ok => "OK"
+        .Warn => "WARN"
+        .Critical => "CRITICAL"
+    }
+}
+
+pub fn max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel {
+    if b.rank() > a.rank() { b } else { a }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewTab {
+    Overview
+    Waiting
+    Risks
+    AiActivity
+    Archive
+}
+
+@derive(Eq, std.Json)
+pub struct GitInfo {
+    pub kind: RepoKind = .NoGit
+    pub branch: str = ""
+    pub unborn_head: bool = false
+    pub remote_url: str = ""
+    pub dirty_count: u64 = 0
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub has_upstream: bool = false
+    pub commit_count: u64 = 0
+    pub last_commit_s: i64 = 0
+    pub last_commit_msg: str = ""
+    pub head_sha: str = ""
+    pub fx_fw_pinned_sha: str = ""
+    pub fx_fw_behind: bool = false
+    pub fx_fw_dirty: bool = false
+    pub error: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct WorktreeInfo {
+    pub name: str = ""
+    pub path: str = ""
+    pub branch: str = ""
+    pub dirty_count: u64 = 0
+    pub last_commit_s: i64 = 0
+    pub last_commit_msg: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct RiskItem {
+    pub project: str = ""
+    pub level: RiskLevel = .Ok
+    pub code: str = ""
+    pub message: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct WaitingItem {
+    pub key: str = ""
+    pub project: str = ""
+    pub source_file: str = ""
+    pub section: str = ""
+    pub text: str = ""
+    pub date_hint: str = ""
+    pub file_mtime_s: i64 = 0
+    pub snoozed: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct ClaimInfo {
+    pub project: str = ""
+    pub file: str = ""
+    pub agent: str = ""
+    pub time_raw: str = ""
+    pub task: str = ""
+    pub paths: Vec<str> = []
+    pub stale: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct ThreadInfo {
+    pub project: str = ""
+    pub topic: str = ""
+    pub latest_file: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub msg_type: str = ""
+    pub time_raw: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct PortInfo {
+    pub service: str = ""
+    pub port: u64 = 0
+    pub source: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct HealthNote {
+    pub source: str = ""
+    pub level: RiskLevel = .Ok
+    pub message: str = ""
+    pub mtime_s: i64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct Project {
+    pub name: str = ""
+    pub path: str = ""
+    pub ecosystem: Ecosystem = .Other
+    pub state: ProjectState = .Active
+    pub pinned: bool = false
+    pub archived: bool = false
+    pub entry_count: u64 = 0
+    pub last_activity_s: i64 = 0
+    pub git: GitInfo = GitInfo {}
+    pub worktrees: Vec<WorktreeInfo> = []
+    pub risk_level: RiskLevel = .Ok
+    pub risks: Vec<RiskItem> = []
+    pub status_summary: str = ""
+    pub handoff_file: str = ""
+    pub ai_files: Vec<str> = []
+    pub waiting: Vec<WaitingItem> = []
+    pub claims: Vec<ClaimInfo> = []
+    pub open_threads: Vec<ThreadInfo> = []
+    pub health_notes: Vec<HealthNote> = []
+    pub ports: Vec<PortInfo> = []
+    pub scripts: Vec<str> = []
+    pub ai_prompt: str = ""
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Summary {
+    pub active: u64 = 0
+    pub archived: u64 = 0
+    pub empty: u64 = 0
+    pub critical_count: u64 = 0
+    pub warn_count: u64 = 0
+    pub waiting_count: u64 = 0
+    pub claim_count: u64 = 0
+    pub open_thread_count: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct Snapshot {
+    pub version: u64 = 1
+    pub root_dir: str = ""
+    pub scanned_at_s: i64 = 0
+    pub fx_fw_head: str = ""
+    pub projects: Vec<Project> = []
+    pub summary: Summary = Summary {}
+}
+
+@derive(Eq, std.Json)
+pub struct ProjectOverride {
+    pub name: str = ""
+    pub group: str = ""
+    /// "", "pinned", or "archived"
+    pub state: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct SnoozedItem {
+    pub key: str = ""
+    pub file_mtime_s: i64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct Config {
+    pub version: u64 = 1
+    pub root_dir: str = "F:\\Programming"
+    pub idle_archive_days: i64 = 45
+    pub window_w: f32 = 1080.0
+    pub window_h: f32 = 720.0
+    pub window_x: f32 = 0.0
+    pub window_y: f32 = 0.0
+    pub window_placed: bool = false
+    pub minimize_to_tray: bool = false
+    pub overrides: Vec<ProjectOverride> = []
+    pub snoozed: Vec<SnoozedItem> = []
+}
+
+/// Computes summary counts across all projects in `snap`.
+pub fn compute_summary(projects: Vec<Project>) -> Summary {
+    let s = Summary {}
+    for p in projects {
+        match p.state {
+            .Active => s.active += 1
+            .Archived => s.archived += 1
+            .Empty => s.empty += 1
+        }
+        for r in p.risks {
+            if r.level is .Critical { s.critical_count += 1 }
+            else if r.level is .Warn { s.warn_count += 1 }
+        }
+        for w in p.waiting {
+            if !w.snoozed { s.waiting_count += 1 }
+        }
+        s.claim_count += p.claims.len()
+        s.open_thread_count += p.open_threads.len()
+    }
+    s
+}

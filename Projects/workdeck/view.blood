@@ -1,0 +1,485 @@
+/// Desktop UI layout for WorkDeck v1 (`ui.app.Runner`).
+namespace workdeck
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    if s.main_open {
+        let origin: Option<ui.app.Point> = if s.cfg.window_placed {
+            .Some(ui.app.Point.new(s.cfg.window_x, s.cfg.window_y))
+        } else { .None }
+        sh.window_with(.Main, "WorkDeck", ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size { w: s.cfg.window_w, h: s.cfg.window_h }
+                initial_origin: origin
+                min: .Some(ui.Size { w: 820.0, h: 540.0 })
+            }
+            theme: .Light
+        })
+        sh.on_close(.CloseWindow)
+        sh.on_change { i => Msg.Changed { w: i.w, h: i.h } }
+    }
+    // Fast tick while scanning (1 project per tick); calm 1s tick when idle.
+    sh.every("tick", std.time.millis(if s.scanning { 25 } else { 1000 }), .Tick)
+}
+
+pub fn draw(_win: Win, s: State, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(rgb(0xF5F6F8)) })
+    v.col("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        draw_header(s, mut v)
+        if s.scanning {
+            draw_scan_bar(s, mut v)
+        }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            draw_sidebar(s, mut v)
+            draw_center(s, mut v)
+            draw_inspector(s, mut v)
+        }
+    }
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Rescan)
+    v.key(.Escape, ui.Mods {}, .ClearQuery)
+    v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .SelectTab(.Overview))
+    v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .SelectTab(.Waiting))
+    v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .SelectTab(.Risks))
+    v.key(.Char { ch: '4' }, ui.Mods { cmd: true }, .SelectTab(.AiActivity))
+    v.key(.Char { ch: '5' }, ui.Mods { cmd: true }, .SelectTab(.Archive))
+}
+
+priv fn pill(key: str, text: str, bg_hex: u32, ink_hex: u32, mut v: ui.View<Msg>) {
+    let f = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let w = v.measure_text(text, f) + 16.0
+    let rs = v.style(ui.Style { bg: .Some(rgb(bg_hex)), radius: 11.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let ts = v.style(ui.Style { font: f, color: .Some(rgb(ink_hex)) })
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center, style: rs }) { mut v =>
+        v.text("t", text, ts)
+    }
+}
+
+priv fn draw_header(s: State, mut v: ui.View<Msg>) {
+    let hs = v.style(ui.Style {
+        bg: .Some(rgb(0xFFFFFF)), pad: ui.Insets.xy(16.0, 10.0)
+        border_w: 1.0, border: .Some(rgb(0xD8DEE6))
+    })
+    let title_s = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+    v.row("header", ui.Box { h: .Fixed(52.0), align: .Center, gap: 10.0, style: hs }) { mut v =>
+        v.text("brand", "WorkDeck", title_s)
+        pill("p_act", "${s.snap.summary.active} Active", 0xE8F1FB, 0x0F6CBD, mut v)
+        let risk_total = s.snap.summary.critical_count + s.snap.summary.warn_count
+        if s.snap.summary.critical_count > 0 {
+            pill("p_risk", "$risk_total Risks", 0xFDE8E8, 0xB42318, mut v)
+        } else if s.snap.summary.warn_count > 0 {
+            pill("p_risk", "$risk_total Warns", 0xFEF3C7, 0x92400E, mut v)
+        } else {
+            pill("p_risk", "All Safe", 0xE6F4EA, 0x137333, mut v)
+        }
+        pill("p_wait", "${s.snap.summary.waiting_count} Waiting", 0xFEF3C7, 0x92400E, mut v)
+        if s.snap.summary.claim_count > 0 || s.snap.summary.open_thread_count > 0 {
+            pill("p_ai", "${s.snap.summary.claim_count} Claims · ${s.snap.summary.open_thread_count} Threads", 0xEDE9FE, 0x5B21B6, mut v)
+        }
+        v.space()
+        let fs = v.style(ui.Style {
+            bg: .Some(rgb(0xF5F6F8)), radius: 6.0, border_w: 1.0, border: .Some(rgb(0xC8D1DC))
+            pad: ui.Insets.xy(10.0, 5.0), color: .Some(rgb(0x1B2430)), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        })
+        v.row("search_wrap", ui.Box { w: .Fixed(220.0), h: .Fixed(30.0) }) { mut v =>
+            v.field("search", "Search projects... (Ctrl+F)", s.query, ui.FieldSpec { style: fs }) { move q => .Query(q) }
+        }
+        let btn_s = v.style(ui.Style {
+            bg: .Some(rgb(0x0F6CBD)), hover_bg: .Some(rgb(0x115EA3)), color: .Some(rgb(0xFFFFFF))
+            radius: 6.0, font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(12.0, 5.0)
+        })
+        v.button_box("refresh", if s.scanning { "Scanning..." } else { "Refresh" }, .Fixed(88.0), .Fixed(30.0), btn_s, .Rescan)
+    }
+}
+
+priv fn draw_scan_bar(s: State, mut v: ui.View<Msg>) {
+    let bs = v.style(ui.Style { bg: .Some(rgb(0xE8F1FB)), pad: ui.Insets.xy(16.0, 5.0) })
+    let ts = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(rgb(0x0F6CBD)) })
+    v.row("scanbar", ui.Box { h: .Fixed(26.0), align: .Center, style: bs }) { mut v =>
+        v.text("msg", "Scanning ${s.scan_done}/${s.scan_total}: ${s.scan_label}", ts)
+    }
+}
+
+priv fn nav_btn(key: str, label: str, active: bool, msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if active { 0xD8E8F8 } else { 0xECEFF3 }))
+        hover_bg: .Some(rgb(if active { 0xD8E8F8 } else { 0xE1E6EC }))
+        color: .Some(rgb(if active { 0x0F6CBD } else { 0x1B2430 }))
+        radius: 6.0, font: ui.Font.sized(13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    v.button_box(key, label, .Fill, .Fixed(30.0), st, msg.clone())
+}
+
+priv fn check_row(key: str, label: str, on: bool, msg: Msg, mut v: ui.View<Msg>) {
+    let blue = rgb(0x0F6CBD)
+    let bs = v.style(ui.Style {
+        bg: .Some(if on { blue } else { rgb(0xFFFFFF) }), radius: 3.0, border_w: 1.5
+        border: .Some(if on { blue } else { rgb(0x767676) })
+    })
+    let ts = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x1B2430)) })
+    v.row(key, ui.Box { h: .Fixed(22.0), gap: 7.0, align: .Center }) { mut v =>
+        v.on_click(msg.clone())
+        v.stack("box", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), style: bs }) { mut v =>
+            if on { v.system_symbol("mark", "checkmark", 15.0, 10.0, ui.FACE_BOLD, ui.IconTint.Color { color: rgb(0xFFFFFF) }) }
+        }
+        v.text("lbl", label, ts)
+    }
+    v.describe_label(label)
+    v.describe(if on { ui.CHECKED } else { 0 }, "")
+}
+
+priv fn draw_sidebar(s: State, mut v: ui.View<Msg>) {
+    let sb = v.style(ui.Style {
+        bg: .Some(rgb(0xECEFF3)), pad: ui.Insets.all(12.0)
+        border_w: 1.0, border: .Some(rgb(0xD8DEE6))
+    })
+    let hdr = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x5A6675)) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    v.col("sidebar", ui.Box { w: .Fixed(200.0), h: .Fill, gap: 4.0, style: sb }) { mut v =>
+        v.text("vh", "VIEWS", hdr)
+        nav_btn("tab_ov", "Overview (${s.snap.summary.active})", s.tab is .Overview, .SelectTab(.Overview), mut v)
+        nav_btn("tab_wt", "Waiting on Me (${s.snap.summary.waiting_count})", s.tab is .Waiting, .SelectTab(.Waiting), mut v)
+        let rcnt = s.snap.summary.critical_count + s.snap.summary.warn_count
+        nav_btn("tab_rk", "Safety Radar ($rcnt)", s.tab is .Risks, .SelectTab(.Risks), mut v)
+        let acnt = s.snap.summary.claim_count + s.snap.summary.open_thread_count
+        nav_btn("tab_ai", "AI Activity ($acnt)", s.tab is .AiActivity, .SelectTab(.AiActivity), mut v)
+        let arcnt = s.snap.summary.archived + s.snap.summary.empty
+        nav_btn("tab_ar", "Archive / Empty ($arcnt)", s.tab is .Archive, .SelectTab(.Archive), mut v)
+
+        v.spacer("sp1", .Fixed(1.0), .Fixed(10.0))
+        v.text("eh", "ECOSYSTEMS", hdr)
+        nav_btn("eco_all", "All Ecosystems", s.eco_filter is .None, .FilterEco(.None), mut v)
+        nav_btn("eco_tr", "Trading", s.eco_filter == .Some(.Trading), .FilterEco(.Some(.Trading)), mut v)
+        nav_btn("eco_ep", "Epicenter", s.eco_filter == .Some(.Epicenter), .FilterEco(.Some(.Epicenter)), mut v)
+        nav_btn("eco_pl", "Platform", s.eco_filter == .Some(.Platform), .FilterEco(.Some(.Platform)), mut v)
+        nav_btn("eco_bl", "Blood", s.eco_filter == .Some(.Blood), .FilterEco(.Some(.Blood)), mut v)
+
+        v.space()
+        let st_lbl = if s.startup is .Blocked { "Start w/ Win (blocked)" } else { "Start with Windows" }
+        check_row("chk_start", st_lbl, s.startup is .On, .ToggleStartup, mut v)
+        check_row("chk_tray", "Minimize to tray", s.cfg.minimize_to_tray, .ToggleTray, mut v)
+        v.spacer("sp2", .Fixed(1.0), .Fixed(4.0))
+        v.text("scanned", "Last scan: ${format_hhmm(s.snap.scanned_at_s + (s.local_s - s.now_s))}", muted)
+        if !s.status.is_empty() {
+            v.text_box("status", s.status, .Fill, .Fixed(32.0), muted)
+        }
+        let qbtn = v.style(ui.Style {
+            bg: .Some(rgb(0xDCE2E9)), hover_bg: .Some(rgb(0xCED6DF)), color: .Some(rgb(0x1B2430))
+            radius: 5.0, font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 4.0)
+        })
+        v.button_box("quit", "Quit WorkDeck", .Fill, .Fixed(26.0), qbtn, .Quit)
+    }
+}
+
+priv fn risk_colors(r: RiskLevel) -> (u32, u32) {
+    match r {
+        .Critical => (0xFDE8E8, 0xB42318)
+        .Warn => (0xFEF3C7, 0x92400E)
+        .Ok => (0xE6F4EA, 0x137333)
+    }
+}
+
+priv fn draw_center(s: State, mut v: ui.View<Msg>) {
+    let cs = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+    v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: cs }) { mut v =>
+        match s.tab {
+            .Overview => draw_project_list(s, false, mut v)
+            .Archive => draw_project_list(s, true, mut v)
+            .Waiting => draw_waiting_tab(s, mut v)
+            .Risks => draw_risks_tab(s, mut v)
+            .AiActivity => draw_ai_tab(s, mut v)
+        }
+    }
+}
+
+priv fn draw_project_list(s: State, archived_tab: bool, mut v: ui.View<Msg>) {
+    let idxs = s.filtered_projects(archived_tab)
+    let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    v.scroll("plist", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        if idxs.is_empty() {
+            v.text("empty", if s.scanning { "Scanning workspace..." } else { "No matching projects." }, muted)
+        }
+        for ix in idxs {
+            let p: view Project = s.snap.projects[ix]
+            let sel = std.text.ascii_lower_str(s.selected) == std.text.ascii_lower_str(p.name)
+            let card_s = v.style(ui.Style {
+                bg: .Some(rgb(if sel { 0xEFF6FC } else { 0xFFFFFF }))
+                radius: 8.0, pad: ui.Insets.all(12.0), border_w: if sel { 1.5 } else { 1.0 }
+                border: .Some(rgb(if sel { 0x0F6CBD } else { 0xD8DEE6 }))
+                hover_border: .Some(rgb(0x0F6CBD))
+            })
+            let title_s = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+            let sub_s = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+            v.col_ix(ix, ui.Box { gap: 4.0, style: card_s }) { mut v =>
+                v.on_click(.SelectProject(p.name.clone()))
+                v.row("top", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("name", p.name, title_s)
+                    pill("eco", p.ecosystem.label(), 0xEEF2F6, 0x334155, mut v)
+                    v.space()
+                    let (rbg, rink) = risk_colors(p.risk_level)
+                    pill("rk", p.risk_level.label(), rbg, rink, mut v)
+                }
+                let meta = match p.git.kind {
+                    .NoGit => "No Git"
+                    .GitRepo | .Worktree => {
+                        let b = if p.git.unborn_head { "unborn HEAD" } else if p.git.branch.is_empty() { "git" } else { p.git.branch.clone() }
+                        let m = b
+                        if p.git.dirty_count > 0 { m.push(" · ${p.git.dirty_count} dirty") }
+                        if p.git.remote_url.is_empty() { m.push(" · NO REMOTE") }
+                        if p.git.ahead > 0 { m.push(" · ${p.git.ahead} unpushed") }
+                        m
+                    }
+                }
+                if !p.worktrees.is_empty() { meta.push(" · +${p.worktrees.len()} worktree(s)") }
+                let wt_open: u64 = 0
+                for w in p.waiting { if !w.snoozed { wt_open += 1 } }
+                if wt_open > 0 { meta.push(" · $wt_open waiting") }
+                meta.push(" · ${format_ago(s.now_s, p.last_activity_s)}")
+                v.text_box("meta", meta, .Fill, .Fixed(18.0), sub_s)
+                if !p.status_summary.is_empty() {
+                    v.text_box("sum", clip_text(p.status_summary, 95), .Fill, .Fixed(18.0), sub_s)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_waiting_tab(s: State, mut v: ui.View<Msg>) {
+    let hdr = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+    let sub = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    v.row("whead", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("t", "Waiting on Me", hdr)
+        v.space()
+        let bstyle = v.style(ui.Style {
+            bg: .Some(rgb(0xE8EEF5)), hover_bg: .Some(rgb(0xD8E2EE)), color: .Some(rgb(0x1B2430))
+            radius: 5.0, font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 4.0)
+        })
+        v.button_box("tog_snz", if s.show_snoozed { "Hide snoozed" } else { "Show snoozed" }, .Fixed(104.0), .Fixed(24.0), bstyle, .ToggleShowSnoozed)
+    }
+    let low_q = std.text.ascii_lower_str(s.query.trim())
+    v.scroll("wlist", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        let shown: u64 = 0
+        let idx: u64 = 0
+        for p in s.snap.projects {
+            for w in p.waiting {
+                if w.snoozed && !s.show_snoozed { continue }
+                if !low_q.is_empty() && !std.text.ascii_lower_str(w.text).contains(low_q) && !std.text.ascii_lower_str(w.project).contains(low_q) { continue }
+                shown += 1
+                let cs = v.style(ui.Style {
+                    bg: .Some(rgb(if w.snoozed { 0xF3F4F6 } else { 0xFFFFFF }))
+                    radius: 7.0, pad: ui.Insets.all(10.0), border_w: 1.0, border: .Some(rgb(0xD8DEE6))
+                })
+                let body_s = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0x1B2430)) })
+                let sm_btn = v.style(ui.Style {
+                    bg: .Some(rgb(0xE8EEF5)), hover_bg: .Some(rgb(0xD8E2EE)), color: .Some(rgb(0x1B2430))
+                    radius: 4.0, font: ui.Font.sized(11.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(8.0, 3.0)
+                })
+                let full_path = std.path.join(p.path, w.source_file)
+                v.col_ix(idx, ui.Box { gap: 4.0, style: cs }) { mut v =>
+                    v.on_click(.SelectProject(p.name.clone()))
+                    v.row("top", ui.Box { h: .Fixed(22.0), align: .Center, gap: 6.0 }) { mut v =>
+                        pill("pr", w.project, 0xE8F1FB, 0x0F6CBD, mut v)
+                        pill("sc", w.section, 0xEEF2F6, 0x334155, mut v)
+                        if !w.date_hint.is_empty() { pill("dt", w.date_hint, 0xFEF3C7, 0x92400E, mut v) }
+                        v.space()
+                        v.button_box("open", "Open", .Fixed(52.0), .Fixed(22.0), sm_btn, .OpenFile(full_path))
+                        v.button_box("snz", if w.snoozed { "Restore" } else { "Snooze" }, .Fixed(62.0), .Fixed(22.0), sm_btn, .ToggleSnooze { key: w.key.clone(), mtime_s: w.file_mtime_s, snooze: !w.snoozed })
+                    }
+                    v.text_box("txt", w.text, .Fill, .Fixed(36.0), body_s)
+                    v.text("src", w.source_file, sub)
+                }
+                idx += 1
+            }
+        }
+        if shown == 0 {
+            v.text("none", "Nothing waiting on you right now.", sub)
+        }
+    }
+}
+
+priv fn draw_risks_tab(s: State, mut v: ui.View<Msg>) {
+    let hdr = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+    let sub = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    v.text("rhead", "Git & Backup Safety Radar", hdr)
+    v.scroll("rlist", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        let idx: u64 = 0
+        for pass in 0..2u64 {
+            let want_crit = pass == 0
+            for p in s.snap.projects {
+                for r in p.risks {
+                    let is_crit = r.level is .Critical
+                    if is_crit != want_crit { continue }
+                    let (rbg, rink) = risk_colors(r.level)
+                    let cs = v.style(ui.Style {
+                        bg: .Some(rgb(0xFFFFFF)), radius: 7.0, pad: ui.Insets.all(10.0)
+                        border_w: 1.0, border: .Some(rgb(if is_crit { 0xF5B5B5 } else { 0xF6D58E }))
+                    })
+                    let msg_s = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0x1B2430)) })
+                    v.col_ix(idx, ui.Box { gap: 4.0, style: cs }) { mut v =>
+                        v.on_click(.SelectProject(p.name.clone()))
+                        v.row("top", ui.Box { h: .Fixed(22.0), align: .Center, gap: 6.0 }) { mut v =>
+                            pill("lv", r.level.label(), rbg, rink, mut v)
+                            pill("pr", r.project, 0xE8F1FB, 0x0F6CBD, mut v)
+                            v.text("cd", r.code, sub)
+                        }
+                        v.text_box("msg", r.message, .Fill, .Fixed(22.0), msg_s)
+                    }
+                    idx += 1
+                }
+            }
+        }
+        if idx == 0 {
+            v.text("none", "No Git or backup warnings across active projects.", sub)
+        }
+    }
+}
+
+priv fn draw_ai_tab(s: State, mut v: ui.View<Msg>) {
+    let hdr = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+    let sub = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    let body = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0x1B2430)) })
+    v.text("ahead", "Active AI Claims & Open Threads", hdr)
+    v.scroll("alist", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        let idx: u64 = 0
+        for p in s.snap.projects {
+            for c in p.claims {
+                let cs = v.style(ui.Style { bg: .Some(rgb(0xFFFFFF)), radius: 7.0, pad: ui.Insets.all(10.0), border_w: 1.0, border: .Some(rgb(0xD8DEE6)) })
+                v.col_ix(idx, ui.Box { gap: 4.0, style: cs }) { mut v =>
+                    v.on_click(.SelectProject(p.name.clone()))
+                    v.row("top", ui.Box { h: .Fixed(22.0), align: .Center, gap: 6.0 }) { mut v =>
+                        pill("k", if c.stale { "STALE CLAIM" } else { "CLAIM" }, if c.stale { 0xFEF3C7 } else { 0xEDE9FE }, if c.stale { 0x92400E } else { 0x5B21B6 }, mut v)
+                        pill("pr", c.project, 0xE8F1FB, 0x0F6CBD, mut v)
+                        v.text("ag", c.agent, sub)
+                    }
+                    v.text_box("tk", c.task, .Fill, .Fixed(20.0), body)
+                    v.text("tm", c.time_raw, sub)
+                }
+                idx += 1
+            }
+            for t in p.open_threads {
+                let cs = v.style(ui.Style { bg: .Some(rgb(0xFFFFFF)), radius: 7.0, pad: ui.Insets.all(10.0), border_w: 1.0, border: .Some(rgb(0xD8DEE6)) })
+                v.col_ix(idx, ui.Box { gap: 4.0, style: cs }) { mut v =>
+                    v.on_click(.SelectProject(p.name.clone()))
+                    v.row("top", ui.Box { h: .Fixed(22.0), align: .Center, gap: 6.0 }) { mut v =>
+                        pill("k", "OPEN THREAD", 0xE8F1FB, 0x0F6CBD, mut v)
+                        pill("pr", t.project, 0xEEF2F6, 0x334155, mut v)
+                        v.text("ty", "${t.msg_type} · from ${t.from}", sub)
+                    }
+                    v.text_box("tp", t.topic, .Fill, .Fixed(20.0), body)
+                }
+                idx += 1
+            }
+        }
+        if idx == 0 {
+            v.text("none", "No active AI claims or open threads across projects.", sub)
+        }
+    }
+}
+
+priv fn draw_inspector(s: State, mut v: ui.View<Msg>) {
+    let ps = v.style(ui.Style {
+        bg: .Some(rgb(0xFFFFFF)), pad: ui.Insets.all(14.0)
+        border_w: 1.0, border: .Some(rgb(0xD8DEE6))
+    })
+    let title_s = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+    let sec_s = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x5A6675)) })
+    let body_s = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0x1B2430)) })
+    let sub_s = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    let act_btn = v.style(ui.Style {
+        bg: .Some(rgb(0xE8EEF5)), hover_bg: .Some(rgb(0xD8E2EE)), color: .Some(rgb(0x1B2430))
+        radius: 5.0, font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let pri_btn = v.style(ui.Style {
+        bg: .Some(rgb(0x0F6CBD)), hover_bg: .Some(rgb(0x115EA3)), color: .Some(rgb(0xFFFFFF))
+        radius: 5.0, font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0)
+    })
+
+    v.col("inspector", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 8.0, style: ps }) { mut v =>
+        let .Some(ix) = s.find_project(s.selected) else {
+            v.text("empty", "Select a project to inspect.", sub_s)
+            return
+        }
+        let p: view Project = s.snap.projects[ix]
+        v.row("itop", ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("nm", p.name, title_s)
+            v.space()
+            pill("eco", p.ecosystem.label(), 0xEEF2F6, 0x334155, mut v)
+        }
+        v.text_box("path", p.path, .Fill, .Fixed(18.0), sub_s)
+
+        v.row("acts1", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v =>
+            v.button_box("open_dir", "Open Folder", .Fixed(92.0), .Fixed(28.0), act_btn, .OpenFolder(p.path.clone()))
+            v.button_box("open_term", "Terminal", .Fixed(78.0), .Fixed(28.0), act_btn, .OpenTerminal(p.path.clone()))
+            if !p.handoff_file.is_empty() {
+                v.button_box("open_hf", "Handoff", .Fixed(74.0), .Fixed(28.0), act_btn, .OpenFile(std.path.join(p.path, p.handoff_file)))
+            }
+        }
+        v.row("acts2", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v =>
+            v.button_box("copy_ai", "Copy AI Prompt", .Fixed(112.0), .Fixed(28.0), pri_btn, .CopyPrompt(p.name.clone()))
+            let arch_lbl = if p.state is .Active { "Archive" } else { "Restore" }
+            v.button_box("arch", arch_lbl, .Fixed(74.0), .Fixed(28.0), act_btn, .ToggleArchive(p.name.clone()))
+        }
+
+        v.scroll("idetail", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            v.text("s_git", "GIT & SAFETY", sec_s)
+            let git_line = match p.git.kind {
+                .NoGit => "Not a Git repository"
+                .GitRepo | .Worktree => {
+                    let b = if p.git.unborn_head { "unborn HEAD (no commits)" } else { p.git.branch.clone() }
+                    "Branch: $b · Commits: ${p.git.commit_count} · Dirty: ${p.git.dirty_count}"
+                }
+            }
+            v.text_box("g1", git_line, .Fill, .Fixed(20.0), body_s)
+            if !(p.git.kind is .NoGit) {
+                let rem = if p.git.remote_url.is_empty() { "Remote: (none configured)" } else { "Remote: ${p.git.remote_url}" }
+                v.text_box("g2", rem, .Fill, .Fixed(18.0), sub_s)
+            }
+            if !p.git.last_commit_msg.is_empty() {
+                v.text_box("g3", "Last commit: ${clip_text(p.git.last_commit_msg, 80)}", .Fill, .Fixed(32.0), sub_s)
+            }
+            for ri in 0..p.risks.len() {
+                let r: view RiskItem = p.risks[ri]
+                let (rbg, rink) = risk_colors(r.level)
+                let rs = v.style(ui.Style { bg: .Some(rgb(rbg)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0) })
+                let ts = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(rgb(rink)) })
+                v.row_ix(ri, ui.Box { style: rs }) { mut v =>
+                    v.text_box("rm", "${r.level.label()}: ${r.message}", .Fill, .Fixed(32.0), ts)
+                }
+            }
+            if !p.worktrees.is_empty() {
+                v.text("s_wt", "ATTACHED WORKTREES", sec_s)
+                for wi in 0..p.worktrees.len() {
+                    let wt: view WorktreeInfo = p.worktrees[wi]
+                    v.text_box("wt_$wi", "${wt.name} (${wt.branch}, ${wt.dirty_count} dirty)", .Fill, .Fixed(18.0), sub_s)
+                }
+            }
+            if !p.status_summary.is_empty() || !p.waiting.is_empty() {
+                v.text("s_st", "STATUS & WAITING ON ME", sec_s)
+                if !p.status_summary.is_empty() {
+                    v.text_box("st_sum", p.status_summary, .Fill, .Fixed(40.0), body_s)
+                }
+                for wi in 0..p.waiting.len() {
+                    let w: view WaitingItem = p.waiting[wi]
+                    if w.snoozed { continue }
+                    v.text_box("w_$wi", "• ${w.text}", .Fill, .Fixed(36.0), sub_s)
+                }
+            }
+            if !p.ports.is_empty() || !p.scripts.is_empty() {
+                v.text("s_v2", "PORTS & LAUNCHERS (v2 preview)", sec_s)
+                if !p.ports.is_empty() {
+                    let ptxt = ""
+                    for pt in p.ports {
+                        if !ptxt.is_empty() { ptxt.push(" · ") }
+                        ptxt.push("${pt.service}:${pt.port}")
+                    }
+                    v.text_box("pts", ptxt, .Fill, .Fixed(32.0), sub_s)
+                }
+                if !p.scripts.is_empty() {
+                    v.text_box("scr", "Scripts: ${std.text.join(p.scripts, ", ")}", .Fill, .Fixed(32.0), sub_s)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,486 @@
+/// Read-only workspace scanner, worktree collapser, ecosystem classifier, risk radar,
+/// and 1-project-per-tick incremental scan state machine.
+namespace workdeck
+
+priv fn stat_mtime_s(path: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.modified.ns / 1_000_000_000
+}
+
+priv fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.kind)
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let s = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+/// Returns true if `<dir>/backups/` has at least one file modified within the last 48 hours.
+priv fn has_recent_backup(dir: str, now_s: i64) -> bool needs { std.sys.Fs } {
+    let bdir = std.path.join(dir, "backups")
+    let entries = std.sys.Fs.list(bdir) catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        let mt = stat_mtime_s(std.path.join(bdir, e.name))
+        if mt > 0 && now_s >= mt && now_s - mt <= 172800 { return true }
+    }
+    false
+}
+
+/// Auto-classifies a project's ecosystem from its name and safe marker files.
+pub fn classify_ecosystem(name: str, dir: str, override_group: str) -> Ecosystem needs { std.sys.Fs } {
+    if !override_group.is_empty() {
+        if parse_ecosystem(override_group) is .Some(eco) { return eco }
+    }
+    let low = std.text.ascii_lower_str(name)
+    if low == "blood" || (std.sys.Fs.exists(std.path.join(dir, "package.blood")) ?? false) {
+        return .Blood
+    }
+    if low.contains("apex") || low.contains("mt5") || low == "report"
+        || (std.sys.Fs.exists(std.path.join(dir, "Approved_Gold_Portfolio")) ?? false) {
+        return .Trading
+    }
+    if low.contains("epicenter") || low.contains("facebook") || low == "business" {
+        return .Epicenter
+    }
+    if low.contains("fx-vault") || low.contains("fx-fw") || low.contains("integrated")
+        || low.contains("personal-app") || low.contains("coop") || low.contains("proposal") {
+        return .Platform
+    }
+    if read_text_opt(std.path.join(dir, "package.json")) is .Some(pkg) {
+        if pkg.contains("@fx-fw/") { return .Platform }
+    }
+    .Other
+}
+
+/// Evaluates all 9 deterministic safety rules for `p`.
+pub fn evaluate_risks(mut p: Project, has_backup_48h: bool) {
+    let risks: Vec<RiskItem> = []
+    if p.state is .Empty {
+        p.risks = move risks
+        p.risk_level = .Ok
+        return
+    }
+    let active = p.state is .Active
+    let low_name = std.text.ascii_lower_str(p.name)
+
+    if active {
+        if p.git.kind is .GitRepo {
+            if p.git.unborn_head && p.git.dirty_count > 0 {
+                risks.push(RiskItem {
+                    project: p.name.clone()
+                    level: .Critical
+                    code: "UNBORN_DIRTY"
+                    message: "Git initialized with no commits yet (${p.git.dirty_count} uncommitted files)"
+                })
+            } else if !p.git.unborn_head && p.git.remote_url.is_empty() {
+                risks.push(RiskItem {
+                    project: p.name.clone()
+                    level: .Critical
+                    code: "NO_REMOTE"
+                    message: "${p.git.commit_count} local commits with no Git remote configured"
+                })
+            }
+        } else if p.git.kind is .NoGit && low_name != "report" {
+            if has_backup_48h {
+                risks.push(RiskItem {
+                    project: p.name.clone()
+                    level: .Warn
+                    code: "NO_GIT_BACKUP_OK"
+                    message: "Not a Git repository (recent backup found in backups/)"
+                })
+            } else {
+                risks.push(RiskItem {
+                    project: p.name.clone()
+                    level: .Critical
+                    code: "NO_GIT_NO_BACKUP"
+                    message: "Not a Git repository and no backup from the last 48h"
+                })
+            }
+        }
+    }
+
+    let total_dirty = p.git.dirty_count
+    for wt in p.worktrees { total_dirty += wt.dirty_count }
+    if total_dirty > 0 && !(p.git.unborn_head && active) {
+        risks.push(RiskItem {
+            project: p.name.clone()
+            level: .Warn
+            code: "DIRTY_WORKTREE"
+            message: "$total_dirty uncommitted file(s)"
+        })
+    }
+
+    if active && p.git.ahead > 0 {
+        risks.push(RiskItem {
+            project: p.name.clone()
+            level: .Warn
+            code: "UNPUSHED"
+            message: "${p.git.ahead} commit(s) not pushed to remote"
+        })
+    }
+
+    if active && (p.git.fx_fw_behind || p.git.fx_fw_dirty) {
+        risks.push(RiskItem {
+            project: p.name.clone()
+            level: .Warn
+            code: "FX_FW_BEHIND"
+            message: "vendor/fx-fw submodule differs from local fx-vault-new-fw HEAD"
+        })
+    }
+
+    for c in p.claims {
+        if c.stale {
+            risks.push(RiskItem {
+                project: p.name.clone()
+                level: .Warn
+                code: "STALE_CLAIM"
+                message: "AI claim by ${c.agent} is older than 3 hours"
+            })
+        }
+    }
+
+    for h in p.health_notes {
+        if !(h.level is .Ok) {
+            risks.push(RiskItem {
+                project: p.name.clone()
+                level: h.level
+                code: "HEALTH_ALERT"
+                message: "${h.source}: ${h.message}"
+            })
+        }
+    }
+
+    let top = RiskLevel.Ok
+    for r in risks { top = max_risk(top, r.level) }
+    p.risks = move risks
+    p.risk_level = top
+}
+
+priv fn scan_ai_chat(project: str, dir: str, now_s: i64, mut claims: Vec<ClaimInfo>, mut threads: Vec<ThreadInfo>) needs { std.sys.Fs } {
+    let claims_dir = std.path.join(dir, "ai-chat\\claims")
+    let claim_entries = std.sys.Fs.list(claims_dir) catch { std.sys.IoError { .. } => [] }
+    for e in claim_entries {
+        if !(e.kind is .File) || !e.name.ends_with(".md") || std.text.ascii_lower_str(e.name) == "readme.md" { continue }
+        if read_text_opt(std.path.join(claims_dir, e.name)) is .Some(raw) {
+            claims.push(parse_claim(project, e.name, raw, now_s))
+        }
+    }
+
+    let threads_dir = std.path.join(dir, "ai-chat\\threads")
+    let topics = std.sys.Fs.list(threads_dir) catch { std.sys.IoError { .. } => [] }
+    for t in topics {
+        if !(t.kind is .Dir) { continue }
+        let tdir = std.path.join(threads_dir, t.name)
+        let files = std.sys.Fs.list(tdir) catch { std.sys.IoError { .. } => continue }
+        let md_names: Vec<str> = []
+        for f in files {
+            if f.kind is .File && f.name.ends_with(".md") { md_names.push(f.name.clone()) }
+        }
+        if md_names.is_empty() { continue }
+        md_names.sort()
+        let latest = md_names[md_names.len() - 1].clone()
+        if read_text_opt(std.path.join(tdir, latest)) is .Some(raw) {
+            if parse_thread_latest(project, t.name, latest, raw) is .Some(info) {
+                threads.push(info)
+            }
+        }
+    }
+}
+
+/// Scans a single project directory (strictly read-only).
+pub fn scan_project(name: str, dir: str, cfg: Config, now_s: i64, attached_wts: Vec<(str, str)>) -> Project needs { std.sys.Fs, std.sys.Process } {
+    let p = Project { name: name.clone(), path: dir.clone() }
+    let ov = find_override(cfg, name)
+    let ov_group = match ov { .Some(o) => o.group.clone(), .None => "" }
+    let ov_state = match ov { .Some(o) => o.state.clone(), .None => "" }
+
+    let top_entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    p.entry_count = top_entries.len()
+    p.ecosystem = classify_ecosystem(name, dir, ov_group)
+    p.last_activity_s = stat_mtime_s(dir)
+
+    if p.entry_count == 0 {
+        p.state = .Empty
+        if ov_state == "pinned" { p.state = .Active; p.pinned = true }
+        else if ov_state == "archived" { p.state = .Archived; p.archived = true }
+        return p
+    }
+
+    // Detect git repo kind.
+    let git_path = std.path.join(dir, ".git")
+    let repo_kind = match stat_kind(git_path) {
+        .Some(.Dir) => RepoKind.GitRepo
+        .Some(.File) => RepoKind.Worktree
+        _ => RepoKind.NoGit
+    }
+    p.git = inspect_git(dir, repo_kind)
+    if p.git.last_commit_s > p.last_activity_s { p.last_activity_s = p.git.last_commit_s }
+
+    // Attached git worktrees.
+    for pair in attached_wts {
+        let wt = inspect_worktree(pair.0, pair.1)
+        if wt.last_commit_s > p.last_activity_s { p.last_activity_s = wt.last_commit_s }
+        p.worktrees.push(wt)
+    }
+
+    // Detect known AI entry docs.
+    let ai_candidates = [
+        "AGENTS.md", "HANDOFF.md", "CLAUDE.md", "GEMINI.md", "AI_INDEX.md",
+        "docs\\PROJECT.md", "docs\\STATUS.md", "docs\\ai-session-context\\ACTIVE_CONTEXT.md",
+        "SUMMARY.md", "ai-chat\\README.md"
+    ]
+    let has_ai_chat = false
+    for rel in ai_candidates {
+        let full = std.path.join(dir, rel)
+        if (std.sys.Fs.exists(full) ?? false) {
+            let norm = rel.replace("\\", "/")
+            p.ai_files.push(norm.clone())
+            if norm == "ai-chat/README.md" { has_ai_chat = true }
+        }
+    }
+
+    // Parse known handoff / status markdown docs.
+    let handoff_files = [
+        "HANDOFF.md",
+        "docs\\PROJECT.md",
+        "docs\\STATUS.md",
+        "docs\\ai-session-context\\ACTIVE_CONTEXT.md",
+        "SUMMARY.md"
+    ]
+    for rel in handoff_files {
+        let full = std.path.join(dir, rel)
+        if !(std.sys.Fs.exists(full) ?? false) { continue }
+        let norm = rel.replace("\\", "/")
+        if p.handoff_file.is_empty() { p.handoff_file = norm.clone() }
+        let mt = stat_mtime_s(full)
+        if mt > p.last_activity_s { p.last_activity_s = mt }
+        if read_text_opt(full) is .Some(raw) {
+            let parsed = parse_markdown_handoff(name, norm, raw, mt)
+            if p.status_summary.is_empty() && !parsed.summary.is_empty() {
+                p.status_summary = parsed.summary.clone()
+            }
+            for w in parsed.waiting { p.waiting.push(w.clone()) }
+        }
+    }
+
+    // Parse docs/discussions/INDEX.md if present.
+    let idx_path = std.path.join(dir, "docs\\discussions\\INDEX.md")
+    if read_text_opt(idx_path) is .Some(raw) {
+        let mt = stat_mtime_s(idx_path)
+        let parsed = parse_discussion_index(name, "docs/discussions/INDEX.md", raw, mt)
+        for w in parsed.waiting { p.waiting.push(w.clone()) }
+        for t in parsed.threads { p.open_threads.push(t.clone()) }
+    }
+
+    // Parse ai-chat claims and threads.
+    if has_ai_chat {
+        scan_ai_chat(name, dir, now_s, mut p.claims, mut p.open_threads)
+    }
+
+    // Health peeks (guard.log, data/STATUS.md).
+    let glog = std.path.join(dir, "data\\local\\logs\\guard.log")
+    if read_text_opt(glog) is .Some(raw) {
+        let mt = stat_mtime_s(glog)
+        if now_s - mt <= 259200 {
+            if parse_guard_log(raw, mt) is .Some(hn) { p.health_notes.push(hn) }
+        }
+    }
+    let fb_stat = std.path.join(dir, "data\\STATUS.md")
+    if read_text_opt(fb_stat) is .Some(raw) {
+        let mt = stat_mtime_s(fb_stat)
+        if parse_fb_status_health(raw, mt) is .Some(hn) { p.health_notes.push(hn) }
+    }
+
+    // Read-only port & launcher script discovery (v2-ready).
+    let (ports, scripts) = scan_ports_and_scripts(dir)
+    p.ports = move ports
+    p.scripts = move scripts
+
+    // Apply snooze state.
+    for i in 0..p.waiting.len() {
+        let k = p.waiting[i].key.clone()
+        let mt = p.waiting[i].file_mtime_s
+        p.waiting[i].snoozed = is_snoozed(cfg, k, mt)
+    }
+
+    // Active vs. Archived state.
+    let idle_s = cfg.idle_archive_days * 86400
+    let has_open_work = !p.waiting.is_empty() || !p.claims.is_empty() || !p.open_threads.is_empty() || p.git.dirty_count > 0
+    if ov_state == "pinned" {
+        p.state = .Active
+        p.pinned = true
+    } else if ov_state == "archived" {
+        p.state = .Archived
+        p.archived = true
+    } else if p.last_activity_s > 0 && now_s > p.last_activity_s && (now_s - p.last_activity_s) > idle_s && !has_open_work {
+        p.state = .Archived
+    } else {
+        p.state = .Active
+    }
+
+    let has_bkp = has_recent_backup(dir, now_s)
+    evaluate_risks(mut p, has_bkp)
+    p.ai_prompt = build_ai_prompt(name, dir, p.ai_files, has_ai_chat, p.git.dirty_count)
+    p
+}
+
+/// Incremental workspace scan job: processes 1 project per `step()` call so the UI never freezes.
+pub struct ScanJob {
+    pub root_dir: str = ""
+    pub now_s: i64 = 0
+    pub queue: Vec<str> = []
+    pub worktrees_by_parent: Map<str, Vec<(str, str)>> = Map.new()
+    pub done: Vec<Project> = []
+    pub index: u64 = 0
+    pub active: bool = false
+    pub current_name: str = ""
+}
+
+pub fn ScanJob.start(root_dir: str, now_s: i64) -> ScanJob needs { std.sys.Fs } {
+    let job = ScanJob { root_dir: root_dir.clone(), now_s, active: true }
+    let entries = std.sys.Fs.list(root_dir) catch { std.sys.IoError { .. } => { job.active = false; return job } }
+
+    let dir_names: Vec<str> = []
+    for e in entries {
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        dir_names.push(e.name.clone())
+    }
+    dir_names.sort_by { a, b =>
+        let la = std.text.ascii_lower_str(a)
+        let lb = std.text.ascii_lower_str(b)
+        if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+    }
+
+    // Pass 1: detect worktrees whose parent folder also exists in `root_dir`.
+    let name_set: Set<str> = Set.new()
+    for n in dir_names { let _ = name_set.insert(std.text.ascii_lower_str(n)) }
+
+    for n in dir_names {
+        let full = std.path.join(root_dir, n)
+        let git_path = std.path.join(full, ".git")
+        let collapsed = false
+        if stat_kind(git_path) is .Some(.File) {
+            if read_text_opt(git_path) is .Some(raw) {
+                if parse_worktree_parent(raw) is .Some(parent) {
+                    let key = std.text.ascii_lower_str(parent)
+                    if name_set.contains(key) {
+                        let list = job.worktrees_by_parent.lookup(key) ?? []
+                        list.push((n.clone(), full.clone()))
+                        job.worktrees_by_parent.insert(key, move list)
+                        collapsed = true
+                    }
+                }
+            }
+        }
+        if !collapsed {
+            job.queue.push(n.clone())
+        }
+    }
+    if job.queue.is_empty() { job.active = false }
+    job
+}
+
+/// Scans the next project in `job.queue`. Returns `true` when all projects have finished.
+pub fn ScanJob.step(mut job: ScanJob, cfg: Config) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !job.active || job.index >= job.queue.len() {
+        job.active = false
+        return true
+    }
+    let name = job.queue[job.index].clone()
+    job.current_name = name.clone()
+    let full = std.path.join(job.root_dir, name)
+    let wts = job.worktrees_by_parent.lookup(std.text.ascii_lower_str(name)) ?? []
+    let proj = scan_project(name, full, cfg, job.now_s, wts)
+    job.done.push(proj)
+    job.index += 1
+    if job.index >= job.queue.len() {
+        job.active = false
+        return true
+    }
+    false
+}
+
+/// Finalizes a completed scan job into a `Snapshot`, resolving `fx-fw` submodule drift across projects.
+pub fn ScanJob.finish(move job: ScanJob) -> Snapshot needs { std.sys.Fs } {
+    let fx_head = ""
+    for p in job.done {
+        let low = std.text.ascii_lower_str(p.name)
+        if (low == "fx-vault-new-fw" || low == "fx-fw") && !p.git.head_sha.is_empty() {
+            fx_head = p.git.head_sha.clone()
+        }
+    }
+
+    let projects = job.done
+    if !fx_head.is_empty() {
+        for i in 0..projects.len() {
+            let pinned = projects[i].git.fx_fw_pinned_sha.clone()
+            if !pinned.is_empty() && pinned != fx_head {
+                projects[i].git.fx_fw_behind = true
+                let has_bkp = has_recent_backup(projects[i].path, job.now_s)
+                evaluate_risks(mut projects[i], has_bkp)
+            }
+        }
+    }
+
+    let summary = compute_summary(projects)
+    Snapshot {
+        version: 1
+        root_dir: job.root_dir
+        scanned_at_s: job.now_s
+        fx_fw_head: fx_head
+        projects: move projects
+        summary
+    }
+}
+
+/// Runs a full synchronous scan (used by `WorkDeck.exe ai ...`).
+pub fn scan_workspace(root_dir: str, cfg: Config, now_s: i64) -> Snapshot needs { std.sys.Fs, std.sys.Process } {
+    let job = ScanJob.start(root_dir, now_s)
+    while job.active {
+        let _ = job.step(cfg)
+    }
+    job.finish()
+}
+
+test "scan synthetic workspace with empty, no-git, handoff, claims, and ports" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("workdeck_scan_")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path().clone()
+
+        // 1. Empty folder
+        std.sys.Fs.make_dir_all(std.path.join(root, "New folder"))?
+
+        // 2. Non-git active folder with HANDOFF.md + firebase.json + no backups -> Critical NO_GIT_NO_BACKUP
+        let fb = std.path.join(root, "Facebook Management")
+        std.sys.Fs.make_dir_all(fb)?
+        std.sys.write_text(std.path.join(fb, "HANDOFF.md"), "# HANDOFF\n\n## Waiting for the admin\n- Print posters by January 5.\n")?
+        std.sys.write_text(std.path.join(fb, "firebase.json"), r#"{"emulators":{"firestore":{"port":8180}}}"#)?
+
+        // 3. Blood-like folder with ai-chat claim & open thread
+        let bl = std.path.join(root, "blood")
+        std.sys.Fs.make_dir_all(std.path.join(bl, "ai-chat\\claims"))?
+        std.sys.Fs.make_dir_all(std.path.join(bl, "ai-chat\\threads\\kickoff"))?
+        std.sys.write_text(std.path.join(bl, "ai-chat\\README.md"), "# chat\n")?
+        std.sys.write_text(std.path.join(bl, "ai-chat\\claims\\bot-1.md"), "agent: bot-1\ntime: 2026-12-30T10:00:00+08:00\ntask: Test\npaths:\n  - a.blood\n")?
+        std.sys.write_text(std.path.join(bl, "ai-chat\\threads\\kickoff\\20261230-110000-bot.md"), "---\nfrom: bot-1\nto: all\ntype: question\n---\nHi\n")?
+
+        let now_s = parse_iso_utc_s("2026-12-30T18:00:00+08:00") ?? 1798624800
+        let cfg = Config { root_dir: root.clone() }
+        let snap = scan_workspace(root, cfg, now_s)
+
+        assert snap.projects.len() == 3
+        assert snap.summary.empty == 1
+        assert snap.summary.active == 2
+        assert snap.summary.waiting_count == 1
+        assert snap.summary.claim_count == 1
+        assert snap.summary.open_thread_count == 1
+        assert snap.summary.critical_count >= 2
+    }
+}

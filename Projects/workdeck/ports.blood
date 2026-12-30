@@ -1,0 +1,74 @@
+/// Read-only detection of Firebase emulator ports (`firebase*.json`) and launcher scripts
+/// (`tools/`, `scripts/`). Stored in v1 Project metadata so v2 can activate Start/Stop/Port-Map.
+namespace workdeck
+
+/// Extracts configured emulator ports from a `firebase*.json` file using `std.json.Cursor`.
+pub fn parse_firebase_ports(source: str, json_text: str) -> Vec<PortInfo> {
+    let out: Vec<PortInfo> = []
+    let root = std.json.Cursor.new(std.bytes.of_str(json_text).view_of())
+    let em = root.field("emulators") catch { std.json.Bad { .. } => return out }
+    let services = ["auth", "firestore", "functions", "storage", "hosting", "ui", "hub", "logging"]
+    for svc in services {
+        let port = try {
+            let obj = em.field(svc)?
+            obj.field("port")?.as_u64()?
+        } catch { std.json.Bad { .. } => 0 }
+        if port > 0 {
+            out.push(PortInfo { service: svc.clone(), port, source: source.clone() })
+        }
+    }
+    out
+}
+
+pub fn is_launcher_script(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".bat") || low.ends_with(".cmd") { return true }
+    if low.ends_with(".ps1") {
+        return low.starts_with("start-") || low.starts_with("stop-") || low.starts_with("guard-")
+            || low.starts_with("run-") || low.starts_with("install_")
+    }
+    false
+}
+
+/// Scans `dir` for `firebase*.json` emulator port configs and launcher scripts in `tools/` / `scripts/`.
+pub fn scan_ports_and_scripts(dir: str) -> (Vec<PortInfo>, Vec<str>) needs { std.sys.Fs } {
+    let ports: Vec<PortInfo> = []
+    let scripts: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return (ports, scripts) }
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        if e.name.starts_with("firebase") && e.name.ends_with(".json") {
+            let raw = std.sys.Fs.read_text(std.path.join(dir, e.name)) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            for p in parse_firebase_ports(e.name, raw) {
+                ports.push(p.clone())
+            }
+        }
+    }
+    for sub in ["tools", "scripts"] {
+        let sub_dir = std.path.join(dir, sub)
+        if !(std.sys.Fs.exists(sub_dir) ?? false) { continue }
+        let items = std.sys.Fs.list(sub_dir) catch { std.sys.IoError { .. } => continue }
+        for f in items {
+            if f.kind is .File && is_launcher_script(f.name) {
+                scripts.push("$sub/${f.name}")
+            }
+        }
+    }
+    scripts.sort()
+    (ports, scripts)
+}
+
+test "parse firebase emulator ports" {
+    let js = r#"{"emulators":{"auth":{"host":"127.0.0.1","port":9199},"firestore":{"port":8180},"ui":{"enabled":true,"port":4100}}}"#
+    let ports = parse_firebase_ports("firebase.json", js)
+    assert ports.len() == 3
+    assert ports[0].service == "auth" && ports[0].port == 9199
+    assert ports[1].service == "firestore" && ports[1].port == 8180
+    assert ports[2].service == "ui" && ports[2].port == 4100
+    assert is_launcher_script("Start-ApexCompass.ps1")
+    assert is_launcher_script("start-gym-app.bat")
+    assert !is_launcher_script("compile.ps1")
+}

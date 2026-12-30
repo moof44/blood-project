@@ -1,0 +1,355 @@
+/// Pure parsers for project handoff files, "Waiting on Me" items, AI claims, threads, health notes,
+/// and one-click AI kickoff prompts.
+namespace workdeck
+
+pub struct ParsedHandoff {
+    pub summary: str = ""
+    pub waiting: Vec<WaitingItem> = []
+    pub threads: Vec<ThreadInfo> = []
+}
+
+/// Strips leading Markdown list markers (`- `, `* `, `1. `, `[ ] `) and surrounding bold markers.
+priv fn clean_item(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("- ") || s.starts_with("* ") {
+        s = s[2..s.len()].trim()
+    } else {
+        // Numbered list item like "1. " or "12. "
+        let i: u64 = 0
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i > 0 && i + 1 < s.len() && s.byte(i) == '.' && s.byte(i + 1) == ' ' {
+            s = s[i + 2..s.len()].trim()
+        }
+    }
+    if s.starts_with("[ ] ") || s.starts_with("[x] ") || s.starts_with("[X] ") {
+        s = s[4..s.len()].trim()
+    }
+    s.replace("**", "").trim().clone()
+}
+
+/// Truncates `s` to at most `max_bytes` on a UTF-8 character boundary.
+pub fn clip_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = s.floor_char_boundary(max_bytes)
+    "${s[0..end]}..."
+}
+
+/// Finds a date phrase such as "January 1", "By January 12", or "Jan 10" inside `text`.
+pub fn extract_date_hint(text: str) -> str {
+    let low = std.text.ascii_lower_str(text)
+    let months = [
+        "january ", "february ", "march ", "april ", "may ", "june ",
+        "july ", "august ", "september ", "october ", "november ", "december ",
+        "jan ", "feb ", "mar ", "apr ", "jun ", "jul ", "aug ", "sep ", "oct ", "nov ", "dec "
+    ]
+    for m in months {
+        let pos = low.find(m) catch { std.NotFound { .. } => continue }
+        let after = pos + m.len()
+        if after >= text.len() { continue }
+        let b = text.byte(after)
+        if b < '0' || b > '9' { continue }
+        let end = after
+        while end < text.len() && ((text.byte(end) >= '0' && text.byte(end) <= '9') || text.byte(end) == '-') {
+            end += 1
+        }
+        // Include leading "By " if immediately before the month name.
+        let start = pos
+        if pos >= 3 && low[pos - 3..pos] == "by " { start = pos - 3 }
+        return text[start..end].trim().clone()
+    }
+    ""
+}
+
+priv fn is_list_line(line: str) -> bool {
+    let t = line.trim()
+    if t.starts_with("- ") || t.starts_with("* ") { return true }
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    i > 0 && i + 1 < t.len() && t.byte(i) == '.' && t.byte(i + 1) == ' '
+}
+
+priv fn heading_text(line: str) -> Option<str> {
+    let t = line.trim()
+    if !t.starts_with("#") { return .None }
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) == '#' { i += 1 }
+    if i >= t.len() || t.byte(i) != ' ' { return .None }
+    .Some(t[i + 1..t.len()].trim().clone())
+}
+
+/// Parses a Markdown handoff/status document (`HANDOFF.md`, `PROJECT.md`, `STATUS.md`,
+/// `ACTIVE_CONTEXT.md`, `SUMMARY.md`) and extracts a status summary plus waiting/action items.
+pub fn parse_markdown_handoff(project: str, rel_file: str, text: str, mtime_s: i64) -> ParsedHandoff {
+    let out = ParsedHandoff {}
+    let sec_low = ""
+    let next_count: u64 = 0
+
+    for raw in text.lines() {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+
+        // Top-level bold status lines (e.g. ACTIVE_CONTEXT.md `> **Status**: ...` or SUMMARY.md `- **Phase:** ...`)
+        if out.summary.is_empty() {
+            let low = std.text.ascii_lower_str(t)
+            if low.starts_with("> **status**:") || low.starts_with("**status**:") || low.starts_with("- **phase:**") || low.starts_with("**phase:**") {
+                let colon = t.find(":") catch { std.NotFound { .. } => 0 }
+                if colon > 0 && colon + 1 < t.len() {
+                    let tail = t[colon + 1..t.len()].clone()
+                    let after = tail.replace("**", "")
+                    out.summary = clip_text(after.trim().clone(), 140)
+                }
+            }
+        }
+
+        if heading_text(t) is .Some(h) {
+            sec_low = std.text.ascii_lower_str(h)
+            continue
+        }
+
+        // Capture a summary line from Phase / Current state / Current Status / Facebook now sections.
+        if out.summary.is_empty() && (sec_low.contains("phase") || sec_low.contains("current state") || sec_low.contains("current status") || sec_low.contains("facebook now")) {
+            let cleaned = clean_item(t)
+            if !cleaned.is_empty() && !cleaned.starts_with("|") {
+                out.summary = clip_text(cleaned, 140)
+            }
+        }
+
+        // Determine if this section holds items waiting on the user.
+        let want_section = ""
+        let limit: u64 = 20
+        if sec_low.contains("waiting for the admin") || sec_low.contains("waiting on") {
+            want_section = "Waiting on Me"
+        } else if sec_low.contains("open question") || sec_low == "open" || sec_low.starts_with("open (") {
+            want_section = "Open Questions"
+        } else if sec_low.contains("next action") || sec_low.contains("next step") || sec_low.contains("immediate next") {
+            want_section = "Next Steps"
+            limit = 5
+        }
+
+        if !want_section.is_empty() && is_list_line(raw) {
+            // Skip deeply nested sub-bullets (4+ leading spaces) to keep inbox crisp.
+            if raw.starts_with("    ") || raw.starts_with("\t") { continue }
+            if want_section == "Next Steps" {
+                if next_count >= limit { continue }
+                next_count += 1
+            }
+            let item_text = clip_text(clean_item(t), 180)
+            if item_text.is_empty() || std.text.ascii_lower_str(item_text) == "none" || std.text.ascii_lower_str(item_text) == "nothing active" {
+                continue
+            }
+            let key = "$project|$rel_file|$item_text"
+            out.waiting.push(WaitingItem {
+                key
+                project: project.clone()
+                source_file: rel_file.clone()
+                section: want_section
+                text: item_text.clone()
+                date_hint: extract_date_hint(item_text)
+                file_mtime_s: mtime_s
+                snoozed: false
+            })
+        }
+    }
+    out
+}
+
+/// Parses `docs/discussions/INDEX.md` Markdown table for rows whose state is `open` or `needs-owner`.
+pub fn parse_discussion_index(project: str, rel_file: str, text: str, mtime_s: i64) -> ParsedHandoff {
+    let out = ParsedHandoff {}
+    for raw in text.lines() {
+        let t = raw.trim()
+        if !t.starts_with("|") || t.contains("---") { continue }
+        let cols = t.split("|")
+        // Expected: "", id, topic, state, waiting_on, last_msg, ""
+        if cols.len() < 6 { continue }
+        let state = std.text.ascii_lower_str(cols[3].trim())
+        if state != "open" && state != "needs-owner" { continue }
+        let topic = cols[2].trim().replace("[", "").replace("]", "")
+        // Strip markdown link target `(file.md)` if present.
+        let clean_topic = match try topic.find("(") {
+            .Ok(i) => topic[0..i].trim().clone()
+            .Err(_) => topic.trim().clone()
+        }
+        let waiting_on = cols[4].trim().clone()
+        let last_msg = cols[5].trim().clone()
+        out.threads.push(ThreadInfo {
+            project: project.clone()
+            topic: clean_topic.clone()
+            latest_file: rel_file.clone()
+            from: last_msg
+            to: waiting_on
+            msg_type: state.clone()
+            time_raw: ""
+        })
+        if state == "needs-owner" {
+            let item_text = "Discussion needs owner: $clean_topic"
+            out.waiting.push(WaitingItem {
+                key: "$project|$rel_file|$item_text"
+                project: project.clone()
+                source_file: rel_file.clone()
+                section: "Needs Owner"
+                text: item_text
+                date_hint: ""
+                file_mtime_s: mtime_s
+                snoozed: false
+            })
+        }
+    }
+    out
+}
+
+/// Parses an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS+HH:MM` or `Z`) to Unix seconds (UTC).
+pub fn parse_iso_utc_s(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() < 19 { return .None }
+    let year = try { std.num.parse_i64(s[0..4])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let month = try { std.num.parse_u64(s[5..7])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let day = try { std.num.parse_u64(s[8..10])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let hour = try { std.num.parse_i64(s[11..13])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let min = try { std.num.parse_i64(s[14..16])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let sec = try { std.num.parse_i64(s[17..19])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let .Some(mo) = std.time.Month.check(month.to_u8()) else { return .None }
+    let .Some(da) = std.time.Day.check(day.to_u8()) else { return .None }
+    let d = std.time.Date { year: year.to_i32(), month: mo, day: da }
+    let base = std.time.days_from_civil(d) * 86400 + hour * 3600 + min * 60 + sec
+    let off_s: i64 = 0
+    if s.len() >= 25 && (s.byte(19) == '+' || s.byte(19) == '-') {
+        let sign: i64 = if s.byte(19) == '+' { 1 } else { -1 }
+        let oh = try { std.num.parse_i64(s[20..22])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let om = try { std.num.parse_i64(s[23..25])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        off_s = sign * (oh * 3600 + om * 60)
+    }
+    .Some(base - off_s)
+}
+
+/// Parses an `ai-chat/claims/<file>.md` claim file. Marks `stale = true` if older than 3 hours.
+pub fn parse_claim(project: str, file: str, text: str, now_s: i64) -> ClaimInfo {
+    let c = ClaimInfo { project: project.clone(), file: file.clone() }
+    let in_paths = false
+    for raw in text.lines() {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if t.starts_with("agent:") { c.agent = t[6..t.len()].trim().clone(); in_paths = false }
+        else if t.starts_with("time:") { c.time_raw = t[5..t.len()].trim().clone(); in_paths = false }
+        else if t.starts_with("task:") { c.task = t[5..t.len()].trim().clone(); in_paths = false }
+        else if t.starts_with("paths:") { in_paths = true }
+        else if in_paths && t.starts_with("- ") { c.paths.push(t[2..t.len()].trim().clone()) }
+    }
+    if parse_iso_utc_s(c.time_raw) is .Some(ts) {
+        if now_s > ts && now_s - ts > 10800 { c.stale = true }
+    }
+    c
+}
+
+/// Parses the YAML frontmatter of the newest message in an `ai-chat/threads/<topic>/` folder.
+/// Returns `.None` if the thread is closed (`type: close`).
+pub fn parse_thread_latest(project: str, topic: str, latest_file: str, text: str) -> Option<ThreadInfo> {
+    let t = ThreadInfo { project: project.clone(), topic: topic.clone(), latest_file: latest_file.clone() }
+    let in_fm = false
+    let seen_fm = false
+    for raw in text.lines() {
+        let s = raw.trim()
+        if s == "---" {
+            if !seen_fm { seen_fm = true; in_fm = true; continue }
+            else { break }
+        }
+        if !in_fm { continue }
+        if s.starts_with("from:") { t.from = s[5..s.len()].trim().clone() }
+        else if s.starts_with("to:") { t.to = s[3..s.len()].trim().clone() }
+        else if s.starts_with("type:") { t.msg_type = std.text.ascii_lower_str(s[5..s.len()].trim()) }
+        else if s.starts_with("time:") { t.time_raw = s[5..s.len()].trim().clone() }
+    }
+    if t.msg_type == "close" { .None } else { .Some(t) }
+}
+
+/// Checks tail lines of `guard.log` for recent `ALERT:` or `error:` entries.
+pub fn parse_guard_log(text: str, mtime_s: i64) -> Option<HealthNote> {
+    let lines = text.lines()
+    let start = if lines.len() > 12 { lines.len() - 12 } else { 0 }
+    let found = ""
+    for i in start..lines.len() {
+        let l = lines[i].trim()
+        if l.contains("ALERT:") || l.contains("error:") {
+            found = l.clone()
+        }
+    }
+    if found.is_empty() { .None }
+    else { .Some(HealthNote { source: "guard.log", level: .Warn, message: clip_text(found, 140), mtime_s }) }
+}
+
+/// Checks `data/STATUS.md` (e.g. Facebook Management daily check) for `PROBLEM:` or `URGENT:` lines.
+pub fn parse_fb_status_health(text: str, mtime_s: i64) -> Option<HealthNote> {
+    for raw in text.lines() {
+        let l = raw.trim()
+        if l.contains("PROBLEM:") || l.contains("URGENT:") {
+            return .Some(HealthNote {
+                source: "data/STATUS.md"
+                level: .Warn
+                message: clip_text(clean_item(l), 140)
+                mtime_s
+            })
+        }
+    }
+    .None
+}
+
+/// Builds a concise one-click kickoff prompt for starting an AI session on `p`.
+pub fn build_ai_prompt(name: str, path: str, ai_files: Vec<str>, has_ai_chat: bool, dirty_count: u64) -> str {
+    let prompt = "Project: $name ($path)."
+    if !ai_files.is_empty() {
+        let joined = std.text.join(ai_files, ", ")
+        prompt.push(" Before making changes, read: $joined.")
+    } else {
+        prompt.push(" Inspect the folder structure and README before making changes.")
+    }
+    if has_ai_chat {
+        prompt.push(" Check ai-chat/claims/ and open threads first.")
+    }
+    if dirty_count > 0 {
+        prompt.push(" Note: $dirty_count uncommitted file(s) currently in the working tree.")
+    }
+    prompt
+}
+
+test "parse Facebook HANDOFF.md with waiting items and dates" {
+    let doc = "# HANDOFF\n\n## Next actions, in order\n1. **January 1, when admin says go:** switch replies.\n2. **Fill January 11-16** posts.\n\n## Facebook now\n- **35 posts scheduled** through January 17.\n\n## Waiting for the admin\n- Print the three counter posters.\n- By January 12: building-front photo.\n"
+    let h = parse_markdown_handoff("Facebook Management", "HANDOFF.md", doc, 1000)
+    assert h.summary.contains("35 posts scheduled")
+    assert h.waiting.len() == 4
+    assert h.waiting[0].section == "Next Steps"
+    assert h.waiting[0].date_hint == "January 1"
+    assert h.waiting[2].section == "Waiting on Me"
+    assert h.waiting[3].date_hint == "By January 12"
+}
+
+test "parse blood PROJECT.md, claims, and threads" {
+    let proj = "# Project\n\n## Current state\n- Sticky notes is built.\n\n## Open questions for the user\n1. Is StickyPad a good name?\n2. Which other AIs will take part?\n"
+    let h = parse_markdown_handoff("blood", "docs/PROJECT.md", proj, 500)
+    assert h.summary == "Sticky notes is built."
+    assert h.waiting.len() == 2
+
+    let claim_doc = "agent: claude-7c2e\ntime: 2026-12-30T14:00:00+08:00\ntask: Edit view\npaths:\n  - Projects/app/view.blood\n"
+    let now_s = parse_iso_utc_s("2026-12-30T18:00:00+08:00") ?? 0
+    let c = parse_claim("blood", "claude-7c2e-view.md", claim_doc, now_s)
+    assert c.agent == "claude-7c2e"
+    assert c.paths.len() == 1
+    assert c.stale
+
+    let open_msg = "---\nfrom: claude-7c2e\nto: all\ntime: 2026-12-30T16:28:31+08:00\ntype: info\n---\nHello\n"
+    assert parse_thread_latest("blood", "kickoff", "20261230-162831.md", open_msg) is .Some(_)
+    let closed_msg = "---\nfrom: claude-9f4b\nto: all\ntype: close\n---\nDone\n"
+    assert parse_thread_latest("blood", "copy-hide", "20261230-173517.md", closed_msg) is .None
+}
+
+test "parse discussion INDEX.md and ACTIVE_CONTEXT.md" {
+    let idx = "| # | Topic | State | Waiting on | Last msg |\n|---|---|---|---|---|\n| 0001 | [Personal OS](0001.md) | resolved | - | MSG-12 |\n| 0002 | [Billing](0002.md) | needs-owner | @Owner | MSG-03 |\n"
+    let d = parse_discussion_index("personal-app", "docs/discussions/INDEX.md", idx, 700)
+    assert d.threads.len() == 1
+    assert d.waiting.len() == 1
+    assert d.waiting[0].section == "Needs Owner"
+
+    let act = "# Active Context\n\n> **Status**: Healthy / Deployed to Production\n\n## 3. Immediate Next Steps\n- Merge 3 duplicate member profiles.\n"
+    let a = parse_markdown_handoff("epicenter-app2", "docs/ai-session-context/ACTIVE_CONTEXT.md", act, 800)
+    assert a.summary == "Healthy / Deployed to Production"
+    assert a.waiting.len() == 1
+}

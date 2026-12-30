@@ -1,0 +1,184 @@
+/// Read-only Git inspection (`std.sys.Process`) and pure output parsers.
+namespace workdeck
+
+priv const GIT_TIMEOUT_NS: u64 = 3_000_000_000
+
+/// Parses the contents of a `.git` file (worktree pointer) and returns the parent repo folder name.
+/// Example: `gitdir: F:/Programming/apex-compass/.git/worktrees/apex-compass-next` -> `.Some("apex-compass")`.
+pub fn parse_worktree_parent(text: str) -> Option<str> {
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let first = lines[0].trim()
+    if !first.starts_with("gitdir:") { return .None }
+    let raw = first[7..first.len()].trim().replace("\\", "/")
+    let marker = "/.git/worktrees/"
+    let idx = raw.find(marker) catch { std.NotFound { .. } => return .None }
+    let before = raw[0..idx].clone()
+    let parts = before.split("/")
+    let last = ""
+    for p in parts {
+        if !p.is_empty() { last = p.clone() }
+    }
+    if last.is_empty() { .None } else { .Some(last) }
+}
+
+/// Counts non-empty lines from `git status --porcelain`.
+pub fn parse_porcelain_count(stdout: str) -> u64 {
+    let n: u64 = 0
+    for line in stdout.lines() {
+        if !line.trim().is_empty() { n += 1 }
+    }
+    n
+}
+
+/// Parses `git rev-list --left-right --count @{u}...HEAD` -> `(behind, ahead)`.
+pub fn parse_ahead_behind(stdout: str) -> Option<(u64, u64)> {
+    let s = stdout.trim().replace("\t", " ")
+    let nums: Vec<u64> = []
+    for part in s.split(" ") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let v = try { std.num.parse_u64(p)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        nums.push(v)
+    }
+    if nums.len() >= 2 { .Some((nums[0], nums[1])) } else { .None }
+}
+
+/// Parses `git log -1 --format=%ct|%s` -> `(unix_timestamp_s, subject)`.
+pub fn parse_log_line(stdout: str) -> (i64, str) {
+    let line = stdout.trim()
+    if line.is_empty() { return (0, "") }
+    let sep = line.find("|") catch { std.NotFound { .. } => return (0, line.clone()) }
+    let ts_s = try { std.num.parse_i64(line[0..sep].trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    let msg = line[sep + 1..line.len()].trim().clone()
+    (ts_s, msg)
+}
+
+/// Parses `git submodule status` output for `vendor/fx-fw` (or any path ending with `fx-fw`).
+/// Returns `(sha, dirty_or_uninit)`.
+pub fn parse_submodule_fx_fw(stdout: str) -> (str, bool) {
+    for raw in stdout.lines() {
+        if raw.len() < 42 { continue }
+        if !raw.contains("fx-fw") { continue }
+        let prefix = raw.byte(0)
+        let dirty = prefix == '+' || prefix == '-' || prefix == 'U'
+        let rest = raw[1..raw.len()].trim()
+        let sp = rest.find(" ") catch { std.NotFound { .. } => rest.len() }
+        let sha = rest[0..sp].trim().clone()
+        return (sha, dirty)
+    }
+    ("", false)
+}
+
+/// Runs a read-only `git` command in `dir` with a 3-second timeout.
+/// Returns `.Some(stdout)` on exit code 0, `.None` otherwise.
+priv fn run_git(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out { return .None }
+    if out.status is .Code { code: 0 } { .Some(out.stdout) } else { .None }
+}
+
+/// Inspects a Git repository or worktree at `dir` (strictly read-only).
+pub fn inspect_git(dir: str, kind: RepoKind) -> GitInfo needs { std.sys.Process, std.sys.Fs } {
+    let info = GitInfo { kind }
+    if kind is .NoGit { return info }
+
+    if run_git(dir, ["status", "--porcelain"]) is .Some(st) {
+        info.dirty_count = parse_porcelain_count(st)
+    }
+    if run_git(dir, ["remote", "get-url", "origin"]) is .Some(rem) {
+        info.remote_url = rem.trim().clone()
+    }
+    if run_git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]) is .Some(br) {
+        let b = br.trim().clone()
+        if b == "HEAD" {
+            // Check whether HEAD is detached or unborn.
+            if run_git(dir, ["rev-parse", "--verify", "HEAD"]) is .Some(sha) {
+                info.branch = "HEAD (detached)"
+                info.head_sha = sha.trim().clone()
+            } else {
+                info.unborn_head = true
+            }
+        } else {
+            info.branch = b
+            if run_git(dir, ["rev-parse", "HEAD"]) is .Some(sha) {
+                info.head_sha = sha.trim().clone()
+            } else {
+                info.unborn_head = true
+            }
+        }
+    } else {
+        info.unborn_head = true
+    }
+
+    if !info.unborn_head {
+        if run_git(dir, ["rev-list", "--count", "HEAD"]) is .Some(cnt) {
+            info.commit_count = try { std.num.parse_u64(cnt.trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        }
+        if run_git(dir, ["log", "-1", "--format=%ct|%s"]) is .Some(lg) {
+            let (ts, msg) = parse_log_line(lg)
+            info.last_commit_s = ts
+            info.last_commit_msg = msg
+        }
+        if run_git(dir, ["rev-list", "--left-right", "--count", "@{u}...HEAD"]) is .Some(ab) {
+            if parse_ahead_behind(ab) is .Some((b, a)) {
+                info.has_upstream = true
+                info.behind = b
+                info.ahead = a
+            }
+        }
+    }
+
+    if (std.sys.Fs.exists(std.path.join(dir, ".gitmodules")) ?? false) {
+        if run_git(dir, ["submodule", "status"]) is .Some(sub) {
+            let (sha, dirty) = parse_submodule_fx_fw(sub)
+            info.fx_fw_pinned_sha = sha
+            info.fx_fw_dirty = dirty
+        }
+    }
+    info
+}
+
+pub fn inspect_worktree(name: str, dir: str) -> WorktreeInfo needs { std.sys.Process } {
+    let wt = WorktreeInfo { name: name.clone(), path: dir.clone() }
+    if run_git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]) is .Some(br) {
+        wt.branch = br.trim().clone()
+    }
+    if run_git(dir, ["status", "--porcelain"]) is .Some(st) {
+        wt.dirty_count = parse_porcelain_count(st)
+    }
+    if run_git(dir, ["log", "-1", "--format=%ct|%s"]) is .Some(lg) {
+        let (ts, msg) = parse_log_line(lg)
+        wt.last_commit_s = ts
+        wt.last_commit_msg = msg
+    }
+    wt
+}
+
+test "parse worktree parent" {
+    let t = "gitdir: F:/Programming/apex-compass/.git/worktrees/apex-compass-next\n"
+    assert parse_worktree_parent(t) == .Some("apex-compass")
+    let t2 = "gitdir: F:\\Programming\\apex-compass\\.git\\worktrees\\apex-compass-recorder"
+    assert parse_worktree_parent(t2) == .Some("apex-compass")
+    assert parse_worktree_parent("not a gitdir") is .None
+}
+
+test "parse porcelain, ahead/behind, log, submodule" {
+    assert parse_porcelain_count(" M docs/PROJECT.md\n?? new.txt\n") == 2
+    assert parse_porcelain_count("") == 0
+    assert parse_ahead_behind("0\t3\n") == .Some((0, 3))
+    assert parse_ahead_behind("2 5") == .Some((2, 5))
+    let (ts, msg) = parse_log_line("1798624000|feat: add parser | with pipe\n")
+    assert ts == 1798624000
+    assert msg == "feat: add parser | with pipe"
+    let (sha, dirty) = parse_submodule_fx_fw("+abcdef1234567890abcdef1234567890abcdef12 vendor/fx-fw (v1)\n")
+    assert sha == "abcdef1234567890abcdef1234567890abcdef12"
+    assert dirty
+    let (sha2, dirty2) = parse_submodule_fx_fw(" 1111111222222233333334444444555555566666 vendor/fx-fw (heads/main)\n")
+    assert sha2 == "1111111222222233333334444444555555566666"
+    assert !dirty2
+}

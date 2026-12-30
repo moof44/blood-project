@@ -1,0 +1,78 @@
+/// Starting WorkDeck with Windows (`HKCU\...\CurrentVersion\Run`).
+/// Tests MUST set `WORKDECK_RUN_KEY` so they never modify the user's real startup list.
+namespace workdeck
+
+extern service Registry {
+    fn set_value(root: u64, @ptr key: Option<[u16]>, @ptr name: Option<[u16]>, kind: u32, @ptr data: Option<[u16]>, bytes: u32) -> i32 = "RegSetKeyValueW"
+    fn get_value(root: u64, @ptr key: Option<[u16]>, @ptr name: Option<[u16]>, flags: u32, kind: u64, @ptr mut data: [u16], mut bytes: u32) -> i32 = "RegGetValueW"
+    fn delete_value(root: u64, @ptr key: Option<[u16]>, @ptr name: Option<[u16]>) -> i32 = "RegDeleteKeyValueW"
+    fn program_path(module: u64, @ptr mut path: [u16], cap: u32) -> u32 = "GetModuleFileNameW"
+}
+
+pub const STARTUP_ARG: str = "--startup"
+
+@derive(Copy, Eq, Show)
+pub enum Startup {
+    Off
+    On
+    Blocked
+}
+
+pub fn startup_label(s: Startup) -> str {
+    match s {
+        .Off => "off"
+        .On => "on"
+        .Blocked => "blocked"
+    }
+}
+
+priv const CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
+priv const NAME: str = "WorkDeck"
+priv const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const APPROVED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+priv const MAX_COMMAND: u64 = 260
+priv const TEXT: u32 = 1
+priv const ANY_KIND: u32 = 0xFFFF
+
+priv fn keys() -> (str, str) needs { std.sys.Env } {
+    if std.sys.Env.var("WORKDECK_RUN_KEY") is .Some(k) && !k.is_empty() { return (k.clone(), "${k}Approved") }
+    (RUN.clone(), APPROVED.clone())
+}
+
+priv fn command() -> Option<Vec<u16>> needs { Registry } {
+    let path: Vec<u16> = std.Vec.filled(MAX_COMMAND, 0)
+    let n = Registry.program_path(0, mut path[..], MAX_COMMAND.to_u32()).to_u64()
+    if n == 0 || n >= MAX_COMMAND { return .None }
+    let out: Vec<u16> = ['"']
+    for i in 0..n { out.push(path[i]) }
+    for u in std.sys.utf8_to_utf16_nul("\" $STARTUP_ARG") { out.push(u) }
+    if out.len() > MAX_COMMAND { .None } else { .Some(move out) }
+}
+
+priv fn read(key: str) -> Option<Vec<u16>> needs { Registry } {
+    let k = std.sys.utf8_to_utf16_nul(key)
+    let name = std.sys.utf8_to_utf16_nul(NAME)
+    let data: Vec<u16> = std.Vec.filled(MAX_COMMAND + 1, 0)
+    let bytes: u32 = data.len().to_u32() * 2
+    if Registry.get_value(CURRENT_USER, .Some(k[..]), .Some(name[..]), ANY_KIND, 0, mut data[..], mut bytes) != 0 { return .None }
+    let out: Vec<u16> = []
+    for i in 0..bytes.to_u64() / 2 { out.push(data[i]) }
+    .Some(move out)
+}
+
+pub fn startup_state() -> Startup needs { Registry, std.sys.Env } {
+    let (run, approved) = keys()
+    let .Some(ours) = command() else { return .Off }
+    let .Some(listed) = read(run) else { return .Off }
+    if listed != ours { return .Off }
+    if read(approved) is .Some(mark) && !mark.is_empty() && mark[0] % 2 == 1 { .Blocked } else { .On }
+}
+
+pub fn set_startup(on: bool) -> bool needs { Registry, std.sys.Env } {
+    let (run, _) = keys()
+    let k = std.sys.utf8_to_utf16_nul(run)
+    let name = std.sys.utf8_to_utf16_nul(NAME)
+    if !on { return Registry.delete_value(CURRENT_USER, .Some(k[..]), .Some(name[..])) == 0 }
+    let .Some(cmd) = command() else { return false }
+    Registry.set_value(CURRENT_USER, .Some(k[..]), .Some(name[..]), TEXT, .Some(cmd[..]), cmd.len().to_u32() * 2) == 0
+}

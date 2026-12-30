@@ -5,7 +5,9 @@ _Last updated: 2026-12-30_
 ## Goal
 
 Build programs in Blood. The first is a **test project**: our own version of Windows Sticky Notes, with
-upgrades. Don't start another app before the user asks for it and it is recorded here.
+upgrades (`Projects/sticky-notes`). The second approved app is **WorkDeck** (`Projects/workdeck`), a
+native project control panel for `F:\Programming` (v1 first, v2 later). Don't start another app before
+the user asks for it and it is recorded here.
 
 ## Current state
 
@@ -17,6 +19,14 @@ upgrades. Don't start another app before the user asks for it and it is recorded
   (`.agents/skills/stickypad/SKILL.md`) that mirrors reminders to Google Calendar when the Google Calendar
   plugin is connected. Its unit and live tests pass on the user's PC. The user keeps real client logins in
   it, so test only with invented data in another folder.
+- WorkDeck v1 is built in `Projects/workdeck` (`WorkDeck.exe`, [decision](decisions/2026-12-30-workdeck-v1.md),
+  [spec](../Projects/workdeck/SPEC.md)), with read-only project discovery, Git worktree collapsing,
+  ecosystem grouping, 9-rule Git & backup Safety Radar, unified "Waiting on Me" & AI Activity inbox
+  with auto-resurfacing snoozes, quick actions (Open Folder/Terminal/Handoff/Copy AI Prompt),
+  optional system tray & Start with Windows, `firebase*.json` port/launcher preview (v2-ready), and
+  JSON AI CLI (`WorkDeck.exe ai ...`) with workspace skill (`.agents/skills/workdeck/SKILL.md`).
+  All 10 unit tests, 21 live CLI checks, and 7 live UI Automation checks pass on isolated synthetic
+  workspaces. Ready for user trial before v2 (service launcher, live port map, tray guard, backups).
 - Blood **v0.0.27** is installed and works on the user's PC (details below).
 
 ## Layout

@@ -1,0 +1,294 @@
+/// Entry point for WorkDeck v1: single-instance lock, `WorkDeck.exe ai ...` JSON CLI,
+/// incremental non-blocking workspace scanning, and desktop UI runner.
+namespace workdeck
+
+priv const LOCK: str = "app.lock"
+priv const SHOW: str = "show-main"
+
+priv fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("WORKDECK_DIR") is .Some(d) && !d.is_empty() { return d.clone() }
+    std.path.join(std.sys.Env.var("APPDATA") ?? ".", "WorkDeck")
+}
+
+priv fn effective_root(cfg: Config) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("WORKDECK_ROOT") is .Some(r) && !r.is_empty() { return r.clone() }
+    cfg.root_dir.clone()
+}
+
+priv fn wall_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+priv fn offset_s(at_s: i64) -> i64 needs { std.sys.Clock } {
+    let t = std.time.local(std.time.Timestamp { ns: at_s * 1_000_000_000 }) catch { std.sys.IoError { .. } => return 0 }
+    let day = std.time.days_from_civil(t.date) * 86400
+    day + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64() - at_s
+}
+
+priv fn emit_json(json: str, out_file: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !out_file.is_empty() {
+        let _ = try std.sys.Fs.write_durable(out_file, json, .Stable)
+    }
+    let _ = try std.sys.Stdio.write_out("$json\n")
+}
+
+priv fn run_ai_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, Registry } {
+    let parsed = parse_ai_args(args)
+    if !parsed.error.is_empty() {
+        emit_json(std.json.encode_pretty(AiResponse { ok: false, error: parsed.error }), parsed.req.out_file)
+        return 1
+    }
+
+    if parsed.req.op == "startup" {
+        if parsed.req.startup == "on" {
+            if !set_startup(true) {
+                emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Windows did not accept the startup change.", startup: startup_label(startup_state()) }), parsed.req.out_file)
+                return 1
+            }
+        } else if parsed.req.startup == "off" {
+            if !set_startup(false) {
+                emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Windows did not accept the startup change.", startup: startup_label(startup_state()) }), parsed.req.out_file)
+                return 1
+            }
+        }
+        emit_json(std.json.encode_pretty(AiResponse { ok: true, startup: startup_label(startup_state()) }), parsed.req.out_file)
+        return 0
+    }
+
+    let dir = data_dir()
+    let now_s = wall_s()
+    let cfg = match load_config(dir, now_s) catch {
+        std.sys.IoError { .. } => {
+            emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Cannot access data dir $dir" }), parsed.req.out_file)
+            return 1
+        }
+    } {
+        .Fresh(c) => c
+        .Good(c) => c
+        .Corrupt { cfg: c, .. } => c
+    }
+    let root = effective_root(cfg)
+
+    let snap_opt: Option<Snapshot> = if !parsed.req.fresh { load_snapshot(dir) } else { .None }
+    let use_cached = match snap_opt {
+        .Some(sn) => sn.root_dir == root && now_s >= sn.scanned_at_s && (now_s - sn.scanned_at_s) <= 60
+        .None => false
+    }
+    let snap = if use_cached {
+        match snap_opt {
+            .Some(sn) => {
+                let s = sn
+                apply_snoozes(cfg, mut s)
+                s
+            }
+            .None => scan_workspace(root, cfg, now_s)
+        }
+    } else {
+        let s = scan_workspace(root, cfg, now_s)
+        let _ = try save_snapshot(dir, s)
+        s
+    }
+
+    let res = execute_ai_snapshot(parsed.req, snap)
+    emit_json(std.json.encode_pretty(res), parsed.req.out_file)
+    if res.ok { 0 } else { 1 }
+}
+
+priv fn sync_window_pos(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    if !s.main_open { return }
+    let at: Option<(f32, f32)> = .None
+    let open = r.with_window(.Main) { mut w => at = w.panel_origin() }
+    if !open { return }
+    if at is .Some((x, y)) && x > -20000.0 && y > -20000.0 {
+        if !s.cfg.window_placed || s.cfg.window_x != x || s.cfg.window_y != y {
+            s.cfg.window_placed = true
+            s.cfg.window_x = x
+            s.cfg.window_y = y
+            s.cfg_dirty = true
+        }
+    }
+}
+
+priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut scan: ScanJob, root: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, Registry, Shell32 } {
+    let jobs = std.mem.replace(mut s.jobs, [])
+    for job in jobs {
+        match job {
+            .Rescan => {
+                scan = ScanJob.start(root, wall_s())
+                s.scanning = scan.active
+                s.scan_done = 0
+                s.scan_total = scan.queue.len()
+                s.scan_label = if !scan.queue.is_empty() { scan.queue[0].clone() } else { "" }
+                r.invalidate(.Main)
+            }
+            .FocusSearch => {
+                if !s.main_open { continue }
+                if !r.is_open(.Main) { s.jobs.push(.FocusSearch); continue }
+                let _ = r.send(mut s, .Main, .Tick) { mut _s, move _m, mut cmds => cmds.focus(ui.key("root").child("header").child("search_wrap").child("search")) }
+            }
+            .RaiseMain => {
+                if !s.main_open { continue }
+                let shown = r.with_window(.Main) { mut w => w.set_visible(true) }
+                if !shown { s.jobs.push(.RaiseMain) }
+            }
+            .OpenFolder(path) => {
+                s.status = if shell_open(path) { "Opened folder." } else { "Could not open folder." }
+                r.invalidate(.Main)
+            }
+            .OpenTerminal(path) => {
+                s.status = if shell_open_terminal(path) { "Opened terminal." } else { "Could not open terminal." }
+                r.invalidate(.Main)
+            }
+            .OpenFile(path) => {
+                s.status = if shell_open(path) { "Opened file." } else { "Could not open file." }
+                r.invalidate(.Main)
+            }
+            .CopyPrompt { project, text } => {
+                let done = false
+                let _ = r.with_window(.Main) { mut w => done = w.clipboard_write(text) }
+                s.status = if done { "Copied AI kickoff prompt for $project." } else { "Could not copy to clipboard." }
+                r.invalidate(.Main)
+            }
+            .Startup(on) => {
+                s.status = if set_startup(on) { "" } else { "Windows did not accept the startup change." }
+                s.startup = startup_state()
+                r.invalidate(.Main)
+            }
+        }
+    }
+    if !s.jobs.is_empty() { r.wake_now() }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Win32, TrayCallback, Registry, Shell32 } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "ai" {
+            return run_ai_cli(args)
+        }
+
+        let dir = data_dir()
+        let ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !ready { std.sys.Stdio.eprintln("WorkDeck: cannot create $dir"); return 1 }
+
+        // Single running copy per data directory.
+        let show = std.path.join(dir, SHOW)
+        let lock = std.sys.Fs.open(std.path.join(dir, LOCK), .ReadWriteCreate) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("WorkDeck: cannot open lock file"); return 1 }
+        }
+        defer { let _ = try std.sys.Fs.close(move lock) }
+        let mine = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !mine {
+            let _ = try std.sys.write_text(show, "")
+            return 0
+        }
+        let _ = try std.sys.Fs.remove(show)
+
+        let now_s = wall_s()
+        let warn = ""
+        let cfg = match load_config(dir, now_s) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("WorkDeck: cannot read config in $dir"); return 1 }
+        } {
+            .Fresh(c) => c
+            .Good(c) => c
+            .Corrupt { cfg: c, kept } => {
+                warn = "Config was damaged and moved to $kept. Loaded defaults."
+                c
+            }
+        }
+        let root = effective_root(cfg)
+        let cached = load_snapshot(dir)
+        let init_snap = match cached {
+            .Some(sn) => if sn.root_dir == root { sn } else { Snapshot { root_dir: root.clone() } }
+            .None => Snapshot { root_dir: root.clone() }
+        }
+        apply_snoozes(cfg, mut init_snap)
+
+        let s = State.start(move cfg, move init_snap, now_s)
+        s.local_s = now_s + offset_s(now_s)
+        s.startup = startup_state()
+        if !warn.is_empty() { s.status = warn }
+
+        // Start an incremental background scan immediately on launch.
+        let scan = ScanJob.start(root, now_s)
+        s.scanning = scan.active
+        s.scan_done = 0
+        s.scan_total = scan.queue.len()
+        s.scan_label = if !scan.queue.is_empty() { scan.queue[0].clone() } else { "" }
+
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+
+        let tray = Tray.open()
+        defer tray.close()
+
+        let saved_s: i64 = 0
+        while r.next(mut s, shell, draw, update) {
+            s.now_s = wall_s()
+            s.local_s = s.now_s + offset_s(s.now_s)
+
+            // Incremental scan: 1 project per tick so the UI stays smooth.
+            if scan.active {
+                s.scan_label = if scan.index < scan.queue.len() { scan.queue[scan.index].clone() } else { "" }
+                let finished = scan.step(s.cfg)
+                s.scan_done = scan.index
+                if finished {
+                    let done_job = std.mem.replace(mut scan, ScanJob {})
+                    let snap = done_job.finish()
+                    apply_snoozes(s.cfg, mut snap)
+                    let _ = try save_snapshot(dir, snap)
+                    s.snap = move snap
+                    s.scanning = false
+                    if s.selected.is_empty() || s.find_project(s.selected) is .None {
+                        for p in s.snap.projects {
+                            if p.state is .Active { s.selected = p.name.clone(); break }
+                        }
+                    }
+                    if s.status.starts_with("Scanning ") { s.status = "" }
+                }
+                r.invalidate(.Main)
+            }
+
+            // Tray visibility when minimize-to-tray is on or window is hidden.
+            if s.cfg.minimize_to_tray || !s.main_open {
+                let tip = "WorkDeck: ${s.snap.summary.active} active, ${s.snap.summary.waiting_count} waiting"
+                let _ = tray.show(tip)
+                if !(tray.clicked() is .None) {
+                    s.main_open = true
+                    s.jobs.push(.RaiseMain)
+                    r.wake_now()
+                }
+            } else {
+                tray.hide()
+            }
+
+            if s.main_open {
+                let st = startup_state()
+                if st != s.startup { s.startup = st; r.invalidate(.Main) }
+            }
+
+            sync_window_pos(mut r, mut s)
+            run_jobs(mut r, mut s, mut scan, root)
+
+            if s.cfg_dirty && s.now_s != saved_s {
+                if (try { save_config(dir, s.cfg)?; true } catch { std.sys.IoError { .. } => false }) {
+                    s.cfg_dirty = false
+                    saved_s = s.now_s
+                }
+            }
+
+            if (std.sys.Fs.exists(show) ?? false) {
+                let _ = try std.sys.Fs.remove(show)
+                s.main_open = true
+                s.jobs.push(.RaiseMain)
+                r.wake_now()
+            }
+
+            if s.quit_requested { break }
+            if !s.main_open && !s.cfg.minimize_to_tray { break }
+        }
+
+        if s.cfg_dirty {
+            let _ = try save_config(dir, s.cfg)
+        }
+        0
+    }
+}

@@ -80,5 +80,12 @@ Add facts here only after running them, with the Blood version.
 - `std.sys.Stdio.write_out` writes to redirected stdout even in a `/SUBSYSTEM:WINDOWS` executable,
   so a desktop app can also serve JSON CLI subcommands.
 - To keep running with no windows, use `Runner.set_quit_policy(.Explicit)`; `sh.every` timers still fire.
-- Not tried yet: the rest of `ui.desktop`, or controlling other programs (no ready-made library was
-  found; it would need calls to Windows functions through `extern service`).
+- `std.sys.Process.run_status(cmd)` works on Windows 11 with `std.sys.command`, `std.sys.in_dir`,
+  `std.sys.arg`, and `std.sys.timeout`, capturing UTF-8 stdout cleanly. When stdio is captured (default),
+  Blood starts children with `CREATE_NO_WINDOW`, so console tools like `git` do not flash a window.
+- `std.sys.Fs.list(dir)` returns `Vec<std.sys.DirEntry>` with `name`, `kind` (`File`/`Dir`/`Symlink`/`Other`),
+  and `hidden`.
+- `ShellExecuteW` links cleanly via `libs: ["shell32"]` in `package.blood` for opening folders, files,
+  URLs, or terminals from a `/SUBSYSTEM:WINDOWS` app.
+- Not tried yet: the rest of `ui.desktop`, `std.sys.Net` localhost port probing, or long-running
+  managed background child processes (`std.sys.spawn_io` + process tree cleanup).

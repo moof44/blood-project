@@ -1,0 +1,143 @@
+/// Loading and saving WorkDeck configuration and cached scan snapshots.
+namespace workdeck
+
+pub const CONFIG_FILE: str = "config.json"
+pub const SNAPSHOT_FILE: str = "snapshot.json"
+
+pub enum LoadedConfig {
+    Fresh(Config)
+    Good(Config)
+    /// The config file was damaged and moved aside to `kept`; defaults are loaded in memory.
+    Corrupt { cfg: Config, kept: str }
+}
+
+pub fn load_config(dir: str, now_s: i64) -> LoadedConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, CONFIG_FILE)
+    if !(std.sys.Fs.exists(path)?) {
+        return .Fresh(Config {})
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => {
+            let kept = "config.corrupt-${now_s}.json"
+            std.sys.Fs.rename(path, std.path.join(dir, kept))?
+            return .Corrupt { cfg: Config {}, kept }
+        }
+        e => fail e
+    }
+    let cfg = std.json.decode<Config>(raw) catch {
+        std.json.Bad { .. } => {
+            let kept = "config.corrupt-${now_s}.json"
+            std.sys.Fs.rename(path, std.path.join(dir, kept))?
+            return .Corrupt { cfg: Config {}, kept }
+        }
+    }
+    if cfg.root_dir.is_empty() { cfg.root_dir = "F:\\Programming" }
+    if cfg.idle_archive_days <= 0 { cfg.idle_archive_days = 45 }
+    if cfg.window_w < 820.0 { cfg.window_w = 1080.0 }
+    if cfg.window_h < 540.0 { cfg.window_h = 720.0 }
+    .Good(cfg)
+}
+
+pub fn save_config(dir: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, CONFIG_FILE)
+    std.sys.Fs.write_durable(path, std.json.encode_pretty(cfg), .Stable)?
+}
+
+pub fn load_snapshot(dir: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let path = std.path.join(dir, SNAPSHOT_FILE)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let snap = std.json.decode<Snapshot>(raw) catch { std.json.Bad { .. } => return .None }
+    .Some(snap)
+}
+
+pub fn save_snapshot(dir: str, snap: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, SNAPSHOT_FILE)
+    std.sys.Fs.write_durable(path, std.json.encode_pretty(snap), .Stable)?
+}
+
+pub fn find_override(cfg: Config, name: str) -> Option<ProjectOverride> {
+    let want = std.text.ascii_lower_str(name)
+    for o in cfg.overrides {
+        if std.text.ascii_lower_str(o.name) == want { return .Some(o.clone()) }
+    }
+    .None
+}
+
+pub fn set_project_state(mut cfg: Config, name: str, state: str) {
+    let want = std.text.ascii_lower_str(name)
+    for i in 0..cfg.overrides.len() {
+        if std.text.ascii_lower_str(cfg.overrides[i].name) == want {
+            cfg.overrides[i].state = state.clone()
+            return
+        }
+    }
+    cfg.overrides.push(ProjectOverride { name: name.clone(), state: state.clone() })
+}
+
+pub fn is_snoozed(cfg: Config, key: str, file_mtime_s: i64) -> bool {
+    for s in cfg.snoozed {
+        if s.key == key && s.file_mtime_s == file_mtime_s { return true }
+    }
+    false
+}
+
+pub fn set_snoozed(mut cfg: Config, key: str, file_mtime_s: i64, snooze: bool) {
+    let next: Vec<SnoozedItem> = []
+    for s in cfg.snoozed {
+        if s.key != key { next.push(s.clone()) }
+    }
+    if snooze {
+        next.push(SnoozedItem { key: key.clone(), file_mtime_s })
+    }
+    cfg.snoozed = move next
+}
+
+/// Applies snoozed flags from `cfg` onto all waiting items in `snap` and refreshes summary counts.
+pub fn apply_snoozes(cfg: Config, mut snap: Snapshot) {
+    for i in 0..snap.projects.len() {
+        for j in 0..snap.projects[i].waiting.len() {
+            let k = snap.projects[i].waiting[j].key.clone()
+            let mt = snap.projects[i].waiting[j].file_mtime_s
+            snap.projects[i].waiting[j].snoozed = is_snoozed(cfg, k, mt)
+        }
+    }
+    snap.summary = compute_summary(snap.projects)
+}
+
+test "config round-trip and corrupt recovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("workdeck_cfg_")?
+        defer { let _ = try tmp.close() }
+        let dir = tmp.path().clone()
+        assert load_config(dir, 1000)? is .Fresh(_)
+
+        let cfg = Config { root_dir: "D:\\Code", idle_archive_days: 30 }
+        set_project_state(mut cfg, "old-app", "archived")
+        set_snoozed(mut cfg, "blood|docs/PROJECT.md|Q1", 555, true)
+        save_config(dir, cfg)?
+
+        let loaded = load_config(dir, 1001)?
+        assert loaded is .Good(_)
+        if loaded is .Good(c) {
+            assert c.root_dir == "D:\\Code"
+            assert c.idle_archive_days == 30
+            assert is_snoozed(c, "blood|docs/PROJECT.md|Q1", 555)
+            // File edited -> automatically unsnoozed!
+            assert !is_snoozed(c, "blood|docs/PROJECT.md|Q1", 556)
+            assert find_override(c, "OLD-APP") is .Some(_)
+        }
+
+        // Corrupt config is moved aside, never overwritten silently.
+        std.sys.write_text(std.path.join(dir, CONFIG_FILE), "{ broken json")?
+        let rec = load_config(dir, 2000)?
+        assert rec is .Corrupt { .. }
+        assert std.sys.Fs.exists(std.path.join(dir, "config.corrupt-2000.json"))?
+    }
+}

@@ -1,0 +1,30 @@
+/// Windows ShellExecuteW helpers for opening project folders, files, and terminals.
+namespace workdeck
+
+extern service Shell32 {
+    fn execute(hwnd: u64, @ptr op: Option<[u16]>, @ptr file: Option<[u16]>, @ptr params: Option<[u16]>, @ptr dir: Option<[u16]>, show: i32) -> u64 = "ShellExecuteW"
+}
+
+priv const SW_SHOWNORMAL: i32 = 1
+
+/// Opens a folder in Windows Explorer or a file in its default application.
+/// Returns `true` when Windows accepted the launch (`HINSTANCE > 32`).
+pub fn shell_open(target: str) -> bool needs { Shell32 } {
+    let op = std.sys.utf8_to_utf16_nul("open")
+    let file = std.sys.utf8_to_utf16_nul(target)
+    Shell32.execute(0, .Some(op[..]), .Some(file[..]), .None, .None, SW_SHOWNORMAL) > 32
+}
+
+/// Opens a terminal in `dir`, preferring Windows Terminal (`wt.exe`) and falling back to PowerShell.
+pub fn shell_open_terminal(dir: str) -> bool needs { Shell32 } {
+    let op = std.sys.utf8_to_utf16_nul("open")
+    let wt = std.sys.utf8_to_utf16_nul("wt.exe")
+    let wt_args = std.sys.utf8_to_utf16_nul("-d \"$dir\"")
+    let cwd = std.sys.utf8_to_utf16_nul(dir)
+    if Shell32.execute(0, .Some(op[..]), .Some(wt[..]), .Some(wt_args[..]), .Some(cwd[..]), SW_SHOWNORMAL) > 32 {
+        return true
+    }
+    let ps = std.sys.utf8_to_utf16_nul("powershell.exe")
+    let ps_args = std.sys.utf8_to_utf16_nul("-NoExit")
+    Shell32.execute(0, .Some(op[..]), .Some(ps[..]), .Some(ps_args[..]), .Some(cwd[..]), SW_SHOWNORMAL) > 32
+}

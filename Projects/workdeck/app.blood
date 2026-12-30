@@ -1,0 +1,261 @@
+/// Pure application state and message reducer for WorkDeck v1.
+namespace workdeck
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Win { Main }
+
+pub enum Job {
+    Rescan
+    FocusSearch
+    RaiseMain
+    OpenFolder(str)
+    OpenTerminal(str)
+    OpenFile(str)
+    CopyPrompt { project: str, text: str }
+    Startup(bool)
+}
+
+pub enum Msg {
+    Tick
+    SelectTab(ViewTab)
+    FilterEco(Option<Ecosystem>)
+    Query(str)
+    ClearQuery
+    FocusSearch
+    SelectProject(str)
+    Rescan
+    OpenFolder(str)
+    OpenTerminal(str)
+    OpenFile(str)
+    CopyPrompt(str)
+    ToggleSnooze { key: str, mtime_s: i64, snooze: bool }
+    ToggleShowSnoozed
+    ToggleArchive(str)
+    TogglePin(str)
+    ToggleStartup
+    ToggleTray
+    CloseWindow
+    Quit
+    Changed { w: f32, h: f32 }
+}
+
+pub struct State {
+    pub cfg: Config = Config {}
+    pub snap: Snapshot = Snapshot {}
+    pub tab: ViewTab = .Overview
+    pub eco_filter: Option<Ecosystem> = .None
+    pub query: str = ""
+    pub selected: str = ""
+    pub show_snoozed: bool = false
+    pub startup: Startup = .Off
+    pub main_open: bool = true
+    pub quit_requested: bool = false
+    pub scanning: bool = false
+    pub scan_done: u64 = 0
+    pub scan_total: u64 = 0
+    pub scan_label: str = ""
+    pub status: str = ""
+    pub cfg_dirty: bool = false
+    pub now_s: i64 = 0
+    pub local_s: i64 = 0
+    pub jobs: Vec<Job> = []
+}
+
+pub fn State.start(move cfg: Config, move snap: Snapshot, now_s: i64) -> State {
+    let sel = ""
+    for p in snap.projects {
+        if p.state is .Active { sel = p.name.clone(); break }
+    }
+    if sel.is_empty() && !snap.projects.is_empty() {
+        sel = snap.projects[0].name.clone()
+    }
+    State { cfg, snap, selected: sel, now_s }
+}
+
+pub fn State.find_project(s: State, name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name)
+    for i in 0..s.snap.projects.len() {
+        if std.text.ascii_lower_str(s.snap.projects[i].name) == want { return .Some(i) }
+    }
+    .None
+}
+
+pub fn matches_query(p: Project, q: str) -> bool {
+    if q.is_empty() { return true }
+    let low = std.text.ascii_lower_str(q.trim())
+    if low.is_empty() { return true }
+    if std.text.ascii_lower_str(p.name).contains(low) { return true }
+    if std.text.ascii_lower_str(p.ecosystem.label()).contains(low) { return true }
+    if std.text.ascii_lower_str(p.git.branch).contains(low) { return true }
+    if std.text.ascii_lower_str(p.status_summary).contains(low) { return true }
+    for w in p.waiting {
+        if std.text.ascii_lower_str(w.text).contains(low) { return true }
+    }
+    for r in p.risks {
+        if std.text.ascii_lower_str(r.message).contains(low) { return true }
+    }
+    false
+}
+
+/// Returns indices of projects visible on `Overview` or `Archive` tabs, sorted by risk then name.
+pub fn State.filtered_projects(s: State, archived_tab: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.snap.projects.len() {
+        let p: view Project = s.snap.projects[i]
+        let is_arch = !(p.state is .Active)
+        if archived_tab != is_arch { continue }
+        if !archived_tab {
+            if s.eco_filter is .Some(e) && p.ecosystem != e { continue }
+        }
+        if !matches_query(p, s.query) { continue }
+        out.push(i)
+    }
+    out.sort_by { a, b =>
+        let pa: view Project = s.snap.projects[a]
+        let pb: view Project = s.snap.projects[b]
+        let ra = pa.risk_level.rank()
+        let rb = pb.risk_level.rank()
+        if ra != rb {
+            if ra > rb { .Less } else { .Greater }
+        } else {
+            let na = std.text.ascii_lower_str(pa.name)
+            let nb = std.text.ascii_lower_str(pb.name)
+            if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+        }
+    }
+    out
+}
+
+pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    apply_msg(mut s, move msg)
+}
+
+pub fn apply_msg(mut s: State, move msg: Msg) {
+    match msg {
+        .Tick => {}
+        .SelectTab(t) => { s.tab = t }
+        .FilterEco(e) => {
+            s.eco_filter = e
+            if s.tab is .Archive { s.tab = .Overview }
+        }
+        .Query(q) => { s.query = q }
+        .ClearQuery => { s.query = "" }
+        .FocusSearch => { s.jobs.push(.FocusSearch) }
+        .SelectProject(name) => { s.selected = name }
+        .Rescan => {
+            if !s.scanning {
+                s.scanning = true
+                s.status = "Scanning ${s.cfg.root_dir}..."
+                s.jobs.push(.Rescan)
+            }
+        }
+        .OpenFolder(path) => { s.jobs.push(.OpenFolder(path)) }
+        .OpenTerminal(path) => { s.jobs.push(.OpenTerminal(path)) }
+        .OpenFile(path) => { s.jobs.push(.OpenFile(path)) }
+        .CopyPrompt(name) => {
+            if s.find_project(name) is .Some(i) {
+                s.jobs.push(.CopyPrompt { project: s.snap.projects[i].name.clone(), text: s.snap.projects[i].ai_prompt.clone() })
+            }
+        }
+        .ToggleSnooze { key, mtime_s, snooze } => {
+            set_snoozed(mut s.cfg, key, mtime_s, snooze)
+            apply_snoozes(s.cfg, mut s.snap)
+            s.cfg_dirty = true
+            s.status = if snooze { "Snoozed item (will reappear if file changes)." } else { "Restored item to Waiting on Me." }
+        }
+        .ToggleShowSnoozed => { s.show_snoozed = !s.show_snoozed }
+        .ToggleArchive(name) => {
+            if s.find_project(name) is .Some(i) {
+                let next_state = if s.snap.projects[i].state is .Active { "archived" } else { "pinned" }
+                set_project_state(mut s.cfg, name, next_state)
+                s.cfg_dirty = true
+                s.status = if next_state == "archived" { "Archived $name." } else { "Pinned $name to Active." }
+                s.jobs.push(.Rescan)
+            }
+        }
+        .TogglePin(name) => {
+            if s.find_project(name) is .Some(i) {
+                let next_state = if s.snap.projects[i].pinned { "" } else { "pinned" }
+                set_project_state(mut s.cfg, name, next_state)
+                s.cfg_dirty = true
+                s.status = if next_state == "pinned" { "Pinned $name to Active." } else { "Cleared pin on $name." }
+                s.jobs.push(.Rescan)
+            }
+        }
+        .ToggleStartup => {
+            let want = !(s.startup is .On)
+            s.jobs.push(.Startup(want))
+        }
+        .ToggleTray => {
+            s.cfg.minimize_to_tray = !s.cfg.minimize_to_tray
+            s.cfg_dirty = true
+            s.status = if s.cfg.minimize_to_tray { "Closing window will keep WorkDeck in the tray." } else { "Closing window will quit WorkDeck." }
+        }
+        .CloseWindow => {
+            if s.cfg.minimize_to_tray {
+                s.main_open = false
+            } else {
+                s.main_open = false
+                s.quit_requested = true
+            }
+        }
+        .Quit => {
+            s.main_open = false
+            s.quit_requested = true
+        }
+        .Changed { w, h } => {
+            if w >= 820.0 && h >= 540.0 {
+                if s.cfg.window_w != w || s.cfg.window_h != h {
+                    s.cfg.window_w = w
+                    s.cfg.window_h = h
+                    s.cfg_dirty = true
+                }
+            }
+        }
+    }
+}
+
+/// Formats a compact relative age such as `just now`, `5m ago`, `3h ago`, `4d ago`.
+pub fn format_ago(now_s: i64, then_s: i64) -> str {
+    if then_s <= 0 { return "unknown" }
+    if now_s <= then_s { return "just now" }
+    let d = now_s - then_s
+    if d < 60 { return "just now" }
+    if d < 3600 { return "${d / 60}m ago" }
+    if d < 86400 { return "${d / 3600}h ago" }
+    "${d / 86400}d ago"
+}
+
+/// Formats a local Unix timestamp as `HH:MM`.
+pub fn format_hhmm(local_s: i64) -> str {
+    if local_s <= 0 { return "--:--" }
+    let t = std.time.utc(std.time.Timestamp { ns: local_s * 1_000_000_000 })
+    let s = std.time.format_time(t.time)
+    if s.len() >= 5 { s[0..5].clone() } else { s }
+}
+
+test "app filtering, sorting by risk, and snooze toggle" {
+    let p_ok = Project { name: "alpha", ecosystem: .Blood, state: .Active, risk_level: .Ok }
+    let p_crit = Project {
+        name: "zeta"
+        ecosystem: .Trading
+        state: .Active
+        risk_level: .Critical
+        waiting: [WaitingItem { key: "zeta|H|Q1", project: "zeta", text: "Q1", file_mtime_s: 100, snoozed: false }]
+    }
+    let p_arch = Project { name: "old", ecosystem: .Epicenter, state: .Archived, risk_level: .Ok }
+    let snap = Snapshot {
+        projects: [p_ok, p_crit, p_arch]
+        summary: Summary { active: 2, archived: 1, waiting_count: 1 }
+    }
+    let s = State.start(Config {}, move snap, 1000)
+    let active = s.filtered_projects(false)
+    assert active.len() == 2
+    // Critical project sorts before Ok project.
+    assert s.snap.projects[active[0]].name == "zeta"
+    assert s.filtered_projects(true).len() == 1
+
+    apply_msg(mut s, .ToggleSnooze { key: "zeta|H|Q1", mtime_s: 100, snooze: true })
+    assert s.snap.summary.waiting_count == 0
+    assert s.cfg_dirty
+}
