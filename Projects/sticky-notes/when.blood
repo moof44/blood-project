@@ -1,0 +1,102 @@
+/// Reading and writing reminder times. Times here are seconds as shown on the user's clock.
+namespace sticky_notes
+
+priv const DAY_S: i64 = 86400
+/// Used when a day is given without a time.
+priv const MORNING_S: i64 = 9 * 3600
+
+priv fn number(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// `16:30`, `4pm` or `4:30pm` as seconds after midnight. A bare number needs am or pm.
+priv fn clock(word: str) -> Option<i64> {
+    let half: Option<i64> = if word.ends_with("am") { .Some(0) } else if word.ends_with("pm") { .Some(12) } else { .None }
+    let digits = word[0..if half is .Some(_) { word.len() - 2 } else { word.len() }].clone()
+    let hour: Option<i64> = .None
+    let minute: i64 = 0
+    let parts: u64 = 0
+    for p in digits.split(":") {
+        let n = number(p)?
+        if parts == 0 { hour = .Some(n) } else { minute = n }
+        parts += 1
+    }
+    let h = hour?
+    if parts > 2 || minute > 59 || (parts == 1 && half is .None) { return .None }
+    if half is .Some(add) {
+        if h < 1 || h > 12 { return .None }
+        return .Some((h % 12 + add) * 3600 + minute * 60)
+    }
+    if h > 23 { return .None }
+    .Some(h * 3600 + minute * 60)
+}
+
+priv fn weekday(word: str) -> Option<i64> {
+    if word.len() < 3 { return .None }
+    let names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+    for i in 0..names.len() { if names[i].starts_with(word) { return .Some(i.to_i64()) } }
+    .None
+}
+
+/// The first day of a date word, counted from 1970-01-01.
+priv fn day_of(word: str, today: i64) -> Option<i64> {
+    if word == "today" { return .Some(today) }
+    if word == "tomorrow" { return .Some(today + 1) }
+    if weekday(word) is .Some(w) {
+        // 1970-01-01 was a Thursday. A weekday's own name means next week.
+        let ahead = (w - (today + 4) % 7 + 7) % 7
+        return .Some(today + if ahead == 0 { 7 } else { ahead })
+    }
+    let date = std.time.parse_date(word) catch { std.Malformed { .. } => return .None }
+    .Some(std.time.days_from_civil(date))
+}
+
+/// Understands `16:30`, `4pm`, `tomorrow 9:00`, `fri 10:00`, `2027-01-05 7:30` and `in 20 min`.
+/// Returns `.None` for anything else and for times that have passed.
+pub fn parse_when(text: str, now: i64) -> Option<i64> {
+    let words: Vec<str> = []
+    for w in std.text.ascii_lower_str(text).split(" ") {
+        if w.is_empty() || w == "in" || w == "at" { continue }
+        // Join "4:30 pm" into one word.
+        if (w == "am" || w == "pm") && !words.is_empty() {
+            let last = words.len() - 1
+            words[last].push(w)
+        } else { words.push(w.clone()) }
+    }
+    if words.is_empty() || words.len() > 2 { return .None }
+    let today = now / DAY_S
+    if words.len() == 2 && number(words[0]) is .Some(n) {
+        let unit: i64 = match words[1] {
+            "m" | "min" | "mins" | "minute" | "minutes" => 60
+            "h" | "hour" | "hours" => 3600
+            "d" | "day" | "days" => DAY_S
+            _ => return .None
+        }
+        return if n > 0 { .Some(now + n * unit) } else { .None }
+    }
+    if words.len() == 1 && clock(words[0]) is .Some(t) {
+        let at = today * DAY_S + t
+        return .Some(if at > now { at } else { at + DAY_S })
+    }
+    let day = day_of(words[0], today)?
+    let t = if words.len() == 2 { clock(words[1])? } else { MORNING_S }
+    let at = day * DAY_S + t
+    if at > now { .Some(at) } else { .None }
+}
+
+pub fn when_text(at: i64, now: i64) -> str {
+    let time = std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 })
+    let clock = std.time.format_time(time.time)
+    let hm: view str = clock[0..5]
+    let days = at / DAY_S - now / DAY_S
+    if days == 0 { return "today $hm" }
+    if days == 1 { return "tomorrow $hm" }
+    "${std.time.format_date(time.date)} $hm"
+}

@@ -1,0 +1,146 @@
+/// The icon near the clock and its notifications. Blood's `ui.desktop` has neither on Windows, so
+/// this calls Windows directly. Handles are plain numbers; 0 means none.
+namespace sticky_notes
+
+extern service Win32 {
+    fn notify_icon(action: u32, @ptr data: Option<[u64]>) -> i32 = "Shell_NotifyIconW"
+    fn create_window(ex: u32, @ptr class: Option<[u16]>, @ptr title: Option<[u16]>, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn default_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 = "DefWindowProcW"
+    fn set_long(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn create_icon(module: u64, w: i32, h: i32, planes: u8, bits: u8, @ptr mask: Option<[u8]>, @ptr pixels: Option<[u8]>) -> u64 = "CreateIcon"
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+}
+
+extern service TrayCallback {
+    @c_symbol("stickypad_tray_proc") fn entry() -> std.ffi.CFn<u64>
+}
+
+priv const WM_TRAY: u32 = 0x8001
+priv const WINDOW_PROC: i32 = -4
+priv const USER_DATA: i32 = -21
+priv const LEFT_UP: u64 = 0x202
+priv const RIGHT_UP: u64 = 0x205
+priv const BALLOON_CLICK: u64 = 0x405
+
+/// Windows calls this for the hidden window. It only notes the last click; `Tray.clicked` reads it.
+@c_fn("stickypad_tray_proc")
+pub fn tray_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 needs { Win32 } {
+    if msg == WM_TRAY {
+        if l == LEFT_UP || l == RIGHT_UP || l == BALLOON_CLICK { let _ = Win32.set_long(hwnd, USER_DATA, l) }
+        return 0
+    }
+    Win32.default_proc(hwnd, msg, w, l)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Click { None, Icon, Notification }
+
+pub struct Tray {
+    priv hwnd: u64 = 0
+    priv icon: u64 = 0
+    priv shown: bool = false
+    priv tip: str = ""
+}
+
+/// Bytes of the Windows `NOTIFYICONDATAW` structure on 64-bit, held as whole words for alignment.
+priv struct IconData { words: Vec<u64> }
+
+priv fn IconData.put(mut d: IconData, at: u64, v: u64) {
+    d.words[at / 8] = d.words[at / 8] | (v << ((at % 8) * 8))
+}
+
+/// Writes `s` as UTF-16, cut to fit `cap` units with the final zero, never inside a pair.
+priv fn IconData.put_text(mut d: IconData, at: u64, cap: u64, s: str) {
+    let units = std.utf16.utf8_to_utf16(s)
+    let n = if units.len() < cap { units.len() } else { cap - 1 }
+    if n < units.len() && n > 0 && std.utf16.is_high_surrogate(units[n - 1]) { n -= 1 }
+    for i in 0..n { d.put(at + i * 2, units[i].to_u64()) }
+}
+
+priv fn Tray.data(t: Tray, flags: u64) -> IconData {
+    let d = IconData { words: std.Vec.filled(122, 0) }
+    d.put(0, 976)
+    d.put(8, t.hwnd)
+    d.put(16, 1)
+    d.put(20, flags)
+    d.put(24, WM_TRAY.to_u64())
+    d.put(32, t.icon)
+    d.put_text(40, 128, t.tip)
+    d
+}
+
+/// A small yellow note, drawn here so the program needs no icon file.
+priv fn note_icon() -> u64 needs { Win32 } {
+    let mask: Vec<u8> = std.Vec.filled(128, 0)
+    let px: Vec<u8> = []
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let inside = x >= 3 && x < 29 && y >= 3 && y < 29
+            let line = (y == 13 || y == 14 || y == 19 || y == 20) && x >= 8 && x < 24
+            // Blue, green, red, opacity.
+            if !inside { for _i in 0..4u64 { px.push(0) } }
+            else if line { px.push(40); px.push(90); px.push(120); px.push(255) }
+            else if y < 9 { px.push(40); px.push(190); px.push(240); px.push(255) }
+            else { px.push(130); px.push(225); px.push(255); px.push(255) }
+        }
+    }
+    Win32.create_icon(0, 32, 32, 1, 32, .Some(mask[..]), .Some(px[..]))
+}
+
+/// Creates the hidden window that owns the icon. The icon itself appears on `Tray.show`.
+pub fn Tray.open() -> Tray needs { Win32, TrayCallback } {
+    // Named so the compiler keeps the function Windows will call.
+    if false { let _ = tray_proc(0, 0, 0, 0) }
+    let class = std.sys.utf8_to_utf16_nul("Static")
+    let title = std.sys.utf8_to_utf16_nul("StickyPadTray")
+    let hwnd = Win32.create_window(0, .Some(class[..]), .Some(title[..]), 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    if hwnd != 0 { let _ = Win32.set_long(hwnd, WINDOW_PROC, std.ffi.CFn.raw(TrayCallback.entry())) }
+    Tray { hwnd, icon: note_icon() }
+}
+
+/// Shows the icon, or updates its hover text. Returns false when Windows refuses.
+pub fn Tray.show(mut t: Tray, tip: str) -> bool needs { Win32 } {
+    if t.hwnd == 0 { return false }
+    if t.shown && t.tip == tip { return true }
+    t.tip = tip.clone()
+    let d = t.data(7)
+    // Adding also covers an icon lost when Explorer restarted.
+    t.shown = Win32.notify_icon(1, .Some(d.words[..])) != 0 || Win32.notify_icon(0, .Some(d.words[..])) != 0
+    t.shown
+}
+
+pub fn Tray.hide(mut t: Tray) needs { Win32 } {
+    if !t.shown { return }
+    let d = t.data(0)
+    let _ = Win32.notify_icon(2, .Some(d.words[..]))
+    t.shown = false
+}
+
+/// Shows a Windows notification. The icon must be showing.
+pub fn Tray.notify(t: Tray, title: str, body: str) -> bool needs { Win32 } {
+    if !t.shown { return false }
+    let d = t.data(0x17)
+    // Windows shows nothing when the body is empty.
+    d.put_text(304, 256, if body.is_empty() { " " } else { body })
+    d.put_text(820, 64, title)
+    // Use our own icon, at its large size, in the notification.
+    d.put(948, 0x24)
+    d.put(968, t.icon)
+    Win32.notify_icon(1, .Some(d.words[..])) != 0
+}
+
+/// The last click since the previous call.
+pub fn Tray.clicked(t: Tray) -> Click needs { Win32 } {
+    if t.hwnd == 0 { return .None }
+    let l = Win32.set_long(t.hwnd, USER_DATA, 0)
+    if l == 0 { .None } else if l == BALLOON_CLICK { .Notification } else { .Icon }
+}
+
+pub fn Tray.close(mut t: Tray) needs { Win32 } {
+    t.hide()
+    if t.hwnd != 0 { let _ = Win32.destroy_window(t.hwnd) }
+    if t.icon != 0 { let _ = Win32.destroy_icon(t.icon) }
+    t.hwnd = 0
+    t.icon = 0
+}

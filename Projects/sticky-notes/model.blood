@@ -1,11 +1,17 @@
 /// Notes and the operations on a collection of them. Pure: no files, no windows.
 namespace sticky_notes
 
+/// Part of a note's text with the same style: bytes `[from, to)`. `style` adds up `BOLD` and so on.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64, pub style: u8 }
+
 /// One note. Text is Markdown-like: `# `, `- `, `[ ] ` and `[x] ` at a line start have meaning.
 @derive(std.Json, Eq)
 pub struct Note {
     pub id: u64 = 0
     pub text: str = ""
+    /// Bold, italic and so on. Text outside every span is plain.
+    pub styles: Vec<Span> = []
     pub color: u64 = 0
     pub x: f32 = 0.0
     pub y: f32 = 0.0
@@ -18,6 +24,12 @@ pub struct Note {
     pub trashed: bool = false
     pub created_s: i64 = 0
     pub edited_s: i64 = 0
+    /// When to remind, in seconds since 1970; 0 means no reminder.
+    pub remind_s: i64 = 0
+    /// The same moment as shown on the user's clock, for display.
+    pub remind_local_s: i64 = 0
+    /// The reminder is due and has not been answered yet.
+    pub ringing: bool = false
 }
 
 /// Everything saved to disk. `version` lets later releases recognise old files.
@@ -53,6 +65,8 @@ pub fn Library.trash(mut lib: Library, id: u64) {
     } else {
         lib.notes[i].trashed = true
         lib.notes[i].open = false
+        lib.notes[i].remind_s = 0
+        lib.notes[i].ringing = false
     }
 }
 
@@ -177,16 +191,51 @@ pub fn ago(now_s: i64, then_s: i64) -> str {
     if days == 1 { "yesterday" } else { "${days} days ago" }
 }
 
+/// Appends `text[from..to]` with its styles written as Markdown. Spaces at the edges of a styled
+/// part go outside the marks, where Markdown needs them.
+priv fn push_markdown(text: str, styles: Vec<u8>, from: u64, to: u64, mut out: str) {
+    let at = from
+    while at < to {
+        let end = run_end(text, styles, at, to)
+        let st = styles[at]
+        let a = at
+        let b = end
+        while a < b && text.byte(a) == ' ' { a += 1 }
+        while b > a && text.byte(b - 1) == ' ' { b -= 1 }
+        out.push(text[at..a])
+        if a < b {
+            if st & BOLD != 0 { out.push("**") }
+            if st & ITALIC != 0 { out.push("*") }
+            if st & STRIKE != 0 { out.push("~~") }
+            if st & UNDERLINE != 0 { out.push("<u>") }
+            out.push(text[a..b])
+            if st & UNDERLINE != 0 { out.push("</u>") }
+            if st & STRIKE != 0 { out.push("~~") }
+            if st & ITALIC != 0 { out.push("*") }
+            if st & BOLD != 0 { out.push("**") }
+        }
+        out.push(text[b..end])
+        at = end
+    }
+}
+
 /// All notes outside the trash as one Markdown document.
 pub fn Library.to_markdown(lib: Library) -> str {
     let out = "# Sticky notes\n"
     for i in lib.listed("", false) {
         out.push("\n---\n\n")
-        for line in lib.notes[i].text.lines() {
-            let m = marker(line)
+        let text: view str = lib.notes[i].text
+        let styles = styles_of(lib.notes[i].styles, text.len())
+        let at: u64 = 0
+        loop {
+            let end = line_end(text, at)
+            let m = marker(text[at..end])
             if m.kind is .Todo | .Done { out.push("- ") }
-            out.push(line)
+            out.push(text[at..at + m.len])
+            push_markdown(text, styles, at + m.len, end, mut out)
             out.push("\n")
+            if end >= text.len() { break }
+            at = end + 1
         }
     }
     out

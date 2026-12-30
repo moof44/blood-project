@@ -12,7 +12,13 @@ pub enum Job {
     Focus(u64)
     Raise(Win)
     Export
+    /// Set a reminder at this time on the user's clock.
+    Remind { id: u64, local_s: i64 }
 }
+
+/// The strip shown above a note's toolbar.
+@derive(Copy, Eq, Show)
+pub enum Panel { None, Color, Format, Remind }
 
 @derive(Eq)
 pub enum Msg {
@@ -30,7 +36,15 @@ pub enum Msg {
     Copy { id: u64, cut: bool }
     Paste(u64)
     Pasted { id: u64, text: str }
-    Palette(u64)
+    /// An editor operation from a button, which hands the keyboard back to the text.
+    Tool { id: u64, op: Op }
+    /// Show this panel, or hide it if it is showing.
+    Toggle { id: u64, panel: Panel }
+    When { id: u64, text: str }
+    SetWhen(u64)
+    Remind { id: u64, local_s: i64 }
+    /// Remove the reminder, or answer one that is due.
+    ClearReminder(u64)
     Color { id: u64, color: u64 }
     OnTop(u64)
     Trash(u64)
@@ -51,7 +65,12 @@ pub struct Pane {
     /// First visible row, and whether the view should move to keep the caret visible.
     pub top: u64 = 0
     pub follow: bool = true
-    pub palette: bool = false
+    pub panel: Panel = .None
+    /// Text in the reminder box, and whether it was not understood.
+    pub when: str = ""
+    pub when_bad: bool = false
+    /// Typing goes to the reminder box, so the note shows no caret.
+    pub in_box: bool = false
     pub drag: bool = false
     /// Last always-on-top value given to the native window.
     pub level: Option<bool> = .None
@@ -69,6 +88,8 @@ pub struct State {
     pub status: str = ""
     pub dirty: bool = false
     pub now_s: i64 = 0
+    /// The same moment on the user's clock.
+    pub local_s: i64 = 0
     pub jobs: Vec<Job> = []
 }
 
@@ -77,13 +98,19 @@ pub fn State.pane(s: State, id: u64) -> Option<u64> {
     .None
 }
 
-priv fn State.show(mut s: State, id: u64) {
-    let .Some(i) = s.lib.index(id) else { return }
-    if s.lib.notes[i].trashed { return }
+/// Opens the note's window if needed, without asking for the keyboard.
+priv fn State.open_pane(mut s: State, id: u64) -> bool {
+    let .Some(i) = s.lib.index(id) else { return false }
+    if s.lib.notes[i].trashed { return false }
     if !s.lib.notes[i].open { s.lib.notes[i].open = true; s.dirty = true }
     if s.pane(id) is .None {
-        s.panes.push(Pane { id, ed: Editor.from_text(s.lib.notes[i].text) })
+        s.panes.push(Pane { id, ed: Editor.from_text(s.lib.notes[i].text, s.lib.notes[i].styles) })
     }
+    true
+}
+
+priv fn State.show(mut s: State, id: u64) {
+    if !s.open_pane(id) { return }
     s.jobs.push(.Raise(.Note(id)))
     s.jobs.push(.Focus(id))
 }
@@ -91,6 +118,28 @@ priv fn State.show(mut s: State, id: u64) {
 priv fn State.drop_pane(mut s: State, id: u64) {
     let .Some(i) = s.pane(id) else { return }
     let _ = try s.panes.remove(i)
+}
+
+/// Reminders still to come.
+pub fn State.waiting(s: State) -> u64 {
+    let n: u64 = 0
+    for note in s.lib.notes { if note.remind_s > 0 { n += 1 } }
+    n
+}
+
+/// Opens every note whose reminder is due and returns their ids.
+pub fn State.ring_due(mut s: State) -> Vec<u64> {
+    let due: Vec<u64> = []
+    for i in 0..s.lib.notes.len() {
+        if s.lib.notes[i].remind_s > 0 && s.lib.notes[i].remind_s <= s.now_s {
+            s.lib.notes[i].remind_s = 0
+            s.lib.notes[i].ringing = true
+            due.push(s.lib.notes[i].id)
+        }
+    }
+    for id in due { let _ = s.open_pane(id) }
+    if !due.is_empty() { s.dirty = true }
+    due
 }
 
 /// Starts from a loaded library: reopens the notes that were open, or shows the list.
@@ -130,13 +179,25 @@ priv fn State.edit(mut s: State, id: u64, op: Op, top: u64) {
     let .Some(p) = s.pane(id) else { return }
     let .Some(n) = s.lib.index(id) else { return }
     s.panes[p].top = top
+    s.panes[p].in_box = false
     s.panes[p].follow = !(op is .Tick(_))
-    s.panes[p].palette = false
+    if s.panes[p].panel is .Color { s.panes[p].panel = .None }
     if s.panes[p].ed.apply(op) {
         s.lib.notes[n].text = s.panes[p].ed.text.clone()
+        s.lib.notes[n].styles = spans_of(s.panes[p].ed.styles)
         s.lib.notes[n].edited_s = s.now_s
         s.dirty = true
     }
+}
+
+priv fn State.remind(mut s: State, id: u64, local_s: i64) {
+    let .Some(p) = s.pane(id) else { return }
+    s.panes[p].panel = .None
+    s.panes[p].when = ""
+    s.panes[p].when_bad = false
+    s.panes[p].in_box = false
+    s.jobs.push(.Remind { id, local_s })
+    s.jobs.push(.Focus(id))
 }
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -147,7 +208,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CloseNote(id) => {
             if s.lib.index(id) is .Some(i) {
                 // An empty note that is closed leaves nothing worth keeping.
-                if s.lib.notes[i].text.trim().is_empty() { s.lib.purge(id) } else { s.lib.notes[i].open = false }
+                if s.lib.notes[i].text.trim().is_empty() {
+                    s.lib.purge(id)
+                } else {
+                    s.lib.notes[i].open = false
+                    // Closing a note answers its reminder.
+                    s.lib.notes[i].ringing = false
+                }
             }
             s.drop_pane(id)
             s.dirty = true
@@ -183,13 +250,46 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.edit(id, .Insert(text.clone()), top)
             }
         }
-        .Palette(id) => {
-            if s.pane(id) is .Some(p) { s.panes[p].palette = !s.panes[p].palette }
+        .Tool { id, op } => {
+            if s.pane(id) is .Some(p) {
+                let top = s.panes[p].top
+                s.edit(id, op, top)
+            }
+            s.jobs.push(.Focus(id))
+        }
+        .Toggle { id, panel } => {
+            let .Some(p) = s.pane(id) else { return }
+            s.panes[p].panel = if s.panes[p].panel == panel { .None } else { panel }
+            s.panes[p].when_bad = false
+            s.panes[p].in_box = false
+            s.jobs.push(.Focus(id))
+        }
+        .When { id, text } => {
+            if s.pane(id) is .Some(p) {
+                s.panes[p].when = text.clone()
+                s.panes[p].in_box = true
+                s.panes[p].when_bad = false
+            }
+        }
+        .SetWhen(id) => {
+            let .Some(p) = s.pane(id) else { return }
+            match parse_when(s.panes[p].when, s.local_s) {
+                .Some(at) => s.remind(id, at)
+                .None => s.panes[p].when_bad = true
+            }
+        }
+        .Remind { id, local_s } => s.remind(id, local_s)
+        .ClearReminder(id) => {
+            if s.lib.index(id) is .Some(i) {
+                s.lib.notes[i].remind_s = 0
+                s.lib.notes[i].ringing = false
+                s.dirty = true
+            }
             s.jobs.push(.Focus(id))
         }
         .Color { id, color } => {
             if s.lib.index(id) is .Some(i) { s.lib.notes[i].color = color % COLOR_COUNT; s.dirty = true }
-            if s.pane(id) is .Some(p) { s.panes[p].palette = false }
+            if s.pane(id) is .Some(p) { s.panes[p].panel = .None }
             s.jobs.push(.Focus(id))
         }
         .OnTop(id) => {

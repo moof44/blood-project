@@ -4,5 +4,9 @@ Package {
     entry: "sticky_notes.main"
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }]
     // A windowed program: no console window behind the notes.
-    ffi: Ffi { windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
+    ffi: Ffi {
+        // Windows functions for the icon near the clock, and the function Windows calls back.
+        symbols: ["Shell_NotifyIconW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "SetWindowLongPtrW", "CreateIcon", "DestroyIcon", "stickypad_tray_proc"]
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"], libs: ["user32", "shell32"] }
+    }
 }

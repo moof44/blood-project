@@ -111,3 +111,61 @@ test "the list opens a note and its search filters" {
     send(mut s, .Query("nothing like this"))
     assert s.lib.listed(s.query, false).is_empty()
 }
+
+test "a due reminder opens its note and is answered by closing it" {
+    let s = with_note("call home")
+    send(mut s, .CloseNote(1))
+    s.lib.notes[0].remind_s = 150
+    assert s.ring_due().is_empty() && s.waiting() == 1
+    s.now_s = 150
+    s.jobs = []
+    assert s.ring_due() == [1]
+    assert s.lib.notes[0].ringing && s.panes.len() == 1 && s.waiting() == 0
+    // It must not take the keyboard from whatever the user is doing.
+    assert s.jobs.is_empty()
+    assert s.ring_due().is_empty()
+    send(mut s, .CloseNote(1))
+    assert !s.lib.notes[0].ringing
+}
+
+test "a trashed note never reminds" {
+    let s = with_note("x")
+    s.lib.notes[0].remind_s = 50
+    send(mut s, .Trash(1))
+    assert s.ring_due().is_empty() && s.waiting() == 0
+}
+
+test "typing a reminder time and pressing Enter sets it" {
+    let s = with_note("pay rent")
+    s.local_s = 20817 * 86400 + 15 * 3600
+    send(mut s, .Toggle { id: 1, panel: .Remind })
+    let w = ui.Scene.open<Msg>(256, 300.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_one)
+    w.input_with(mut s, .Down { x: 80.0, y: 203.0 }, draw_one, on)
+    w.input_with(mut s, .Up { x: 80.0, y: 203.0 }, draw_one, on)
+    w.input_with(mut s, .Commit { text: "soon" }, draw_one, on)
+    assert s.panes[0].when == "soon" && s.lib.notes[0].text == "pay rent"
+    s.jobs = []
+    w.input_with(mut s, .Key { key: .Enter }, draw_one, on)
+    assert s.panes[0].when_bad && s.jobs.is_empty()
+    send(mut s, .When { id: 1, text: "16:30" })
+    w.input_with(mut s, .Key { key: .Enter }, draw_one, on)
+    assert s.jobs[0] == .Remind { id: 1, local_s: 20817 * 86400 + 16 * 3600 + 1800 }
+    assert s.panes[0].panel is .None && s.lib.notes[0].text == "pay rent"
+}
+
+test "styles from the keyboard are saved with the note" {
+    let s = with_note("hi")
+    let w = ui.Scene.open<Msg>(256, 300.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_one)
+    w.input_with(mut s, .Down { x: 200.0, y: 22.0 }, draw_one, on)
+    w.input_with(mut s, .Up { x: 200.0, y: 22.0 }, draw_one, on)
+    w.input_with(mut s, .Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } }, draw_one, on)
+    w.input_with(mut s, .Commit { text: "!" }, draw_one, on)
+    assert s.lib.notes[0].text == "hi!" && s.lib.notes[0].styles == [Span { from: 2, to: 3, style: BOLD }]
+    send(mut s, .CloseNote(1))
+    send(mut s, .Open(1))
+    assert s.panes[0].ed.styles[2] == BOLD
+}

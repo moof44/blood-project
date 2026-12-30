@@ -18,12 +18,21 @@ Our own version of Windows Sticky Notes, written in Blood. "StickyPad" is a work
 | Separate note windows that reopen where they were | Keep any note on top of other windows |
 | List of all notes with search | Checklists with clickable boxes and a count |
 | Seven colours, one dark | `#tags`: click one to filter |
+| Bold, italic, underline, strikethrough | Reminders: the note opens by itself and stays on top until answered |
 | Bullets, headings, undo and redo | Trash with restore; deleting forever takes two clicks |
 | Saves by itself | Backup, and recovery from a damaged file |
 | | No account; notes stay in one readable file; Markdown export |
 
-**Not included:** bold, italic, underline and strikethrough inside a line, pictures, sync, reminders,
-start with Windows.
+**Not included:** pictures, sync, repeating reminders, start with Windows.
+
+## Reminders
+
+Click the bell. Times it understands: `16:30`, `4pm`, `20 min`, `2 hours`, `tomorrow 9:00`, `fri 9:00`,
+`2027-01-05 7:30`. A day without a time means 9:00.
+
+Reminders need the app running. While one is waiting, the app stays on after you close its windows, with
+a yellow icon near the clock; click it or start the app again to see your notes. After Quit or a PC
+restart, a missed reminder shows the next time you start the app.
 
 ## Shortcuts
 
@@ -33,6 +42,7 @@ start with Windows.
 | Ctrl+F | All notes and search |
 | Ctrl+D | Move to trash |
 | Ctrl+P | Keep on top |
+| Ctrl+B / Ctrl+I / Ctrl+U / Ctrl+Shift+X | Bold / italic / underline / strikethrough |
 | Ctrl+T / Ctrl+Shift+L / Ctrl+H | Checklist / bullets / heading |
 | Ctrl+Enter | Tick the current item |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
@@ -51,9 +61,11 @@ written since then. A damaged file is renamed, never overwritten.
 |---|---|
 | `model.blood` | Notes, search, tags, trash |
 | `editor.blood` | Text editing and line wrapping |
+| `when.blood` | Reading and writing reminder times |
 | `storage.blood` | Loading, saving, backup, export |
 | `app.blood` | App state and what each message does |
 | `view.blood` | How windows look; keys and clicks |
-| `main.blood` | Start-up, single running copy, clipboard, window positions |
+| `tray.blood` | Icon near the clock and Windows notifications |
+| `main.blood` | Start-up, single running copy, clipboard, window positions, reminders |
 
-All but `main.blood` can be tested without real files or windows, so keep logic out of it.
+All but `main.blood` and `tray.blood` can be tested without real files or windows, so keep logic out of it.

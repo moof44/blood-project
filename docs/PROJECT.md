@@ -10,7 +10,8 @@ upgrades. Don't start another app before the user asks for it and it is recorded
 ## Current state
 
 - Shared docs and AI conversation rules are in place.
-- Sticky notes version 1 is built in `Projects/sticky-notes` (working name "StickyPad"). Its unit and
+- The folder is a local Git repository with no remote ([rules](decisions/2026-12-30-git-repository.md)).
+- Sticky notes is built, with text styles and reminders, in `Projects/sticky-notes` (working name "StickyPad"). Its unit and
   live tests pass on the user's PC. The user has not tried it yet.
 - Blood **v0.0.27** is installed and works on the user's PC (details below).
 
@@ -40,5 +41,4 @@ Don't run `blood update` or install another version without the user's agreement
 ## Open questions for the user
 
 1. Sticky notes: what should change after trying it, and is "StickyPad" a good name?
-2. Should this folder be a Git repository? It would give us history and let AIs work on separate branches.
-3. Which other AIs will take part?
+2. Which other AIs will take part?

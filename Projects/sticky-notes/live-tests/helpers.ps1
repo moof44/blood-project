@@ -23,6 +23,13 @@ public static class W {
  [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
  // Ctrl (and Shift) held in the app's own key state only, not on the real keyboard.
  public static void Ctrl(IntPtr h, int vk, bool shift){ uint p; uint t=GetWindowThreadProcessId(h,out p); uint me=GetCurrentThreadId(); AttachThreadInput(me,t,true); var k=new byte[256]; k[0x11]=0x80;k[0xA2]=0x80; if(shift){k[0x10]=0x80;k[0xA0]=0x80;} SetKeyboardState(k); Key(h,vk); System.Threading.Thread.Sleep(250); SetKeyboardState(new byte[256]); AttachThreadInput(me,t,false); System.Threading.Thread.Sleep(150);}
+ [StructLayout(LayoutKind.Sequential)] struct NI { public uint cb; public IntPtr h; public uint id; public Guid g; }
+ [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref NI i, out R r);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
+ [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref R p);
+ // Whether this process shows an icon near the clock.
+ public static bool HasIcon(int pid){ IntPtr h=IntPtr.Zero; while((h=FindWindowEx(IntPtr.Zero,h,"Static","StickyPadTray"))!=IntPtr.Zero){ uint p; GetWindowThreadProcessId(h,out p); if(p!=pid) continue; var i=new NI(); i.cb=(uint)Marshal.SizeOf(typeof(NI)); i.h=h; i.id=1; R r; return Shell_NotifyIconGetRect(ref i,out r)>=0; } return false; }
+ public static R Client(IntPtr h, int x, int y){ var r=new R(); r.L=x; r.T=y; ScreenToClient(h,ref r); return r; }
  public struct R { public int L,T,Rt,B; }
  public static string Title(IntPtr h){var s=new StringBuilder(300);GetWindowText(h,s,300);return s.ToString();}
  public static List<IntPtr> Of(uint pid){var o=new List<IntPtr>();EnumWindows((h,l)=>{uint p;GetWindowThreadProcessId(h,out p);if(p==pid&&IsWindowVisible(h)&&Title(h)!="")o.Add(h);return true;},IntPtr.Zero);return o;}

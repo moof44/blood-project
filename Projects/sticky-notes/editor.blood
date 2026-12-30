@@ -26,12 +26,50 @@ priv fn prefix_of(kind: LineKind) -> str {
     }
 }
 
-pub struct Snapshot { pub text: str, pub caret: u64, pub anchor: u64 }
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const UNDERLINE: u8 = 4
+pub const STRIKE: u8 = 8
+
+/// One style per byte of a text of `len` bytes. Spans that don't fit are cut, never trusted.
+pub fn styles_of(spans: Vec<Span>, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.filled(len, 0)
+    for sp in spans {
+        let to = if sp.to < len { sp.to } else { len }
+        for i in sp.from..to { out[i] = sp.style & 15 }
+    }
+    out
+}
+
+pub fn spans_of(styles: Vec<u8>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let at: u64 = 0
+    while at < styles.len() {
+        let end = at + 1
+        while end < styles.len() && styles[end] == styles[at] { end += 1 }
+        if styles[at] != 0 { out.push(Span { from: at, to: end, style: styles[at] }) }
+        at = end
+    }
+    out
+}
+
+/// Where the run of characters styled like the one at `at` ends. Always a character boundary.
+pub fn run_end(text: str, styles: Vec<u8>, at: u64, limit: u64) -> u64 {
+    let i = at
+    while i < limit && styles[i] == styles[at] { i += std.text.decode_char(text, i).len }
+    if i > limit { limit } else { i }
+}
+
+pub struct Snapshot { pub text: str, pub styles: Vec<u8>, pub caret: u64, pub anchor: u64 }
 
 pub const UNDO_LIMIT: u64 = 200
 
 pub struct Editor {
     pub text: str = ""
+    /// One style per byte of `text`.
+    pub styles: Vec<u8> = []
+    /// Style chosen for the next typed text, when it differs from its surroundings.
+    pub next_style: Option<u8> = .None
     /// Byte offsets into `text`, always on character boundaries. Equal when nothing is selected.
     pub caret: u64 = 0
     pub anchor: u64 = 0
@@ -53,14 +91,16 @@ pub enum Op {
     SelectAll
     /// Turn the selected lines into this kind, or back to plain if they already are.
     Mark(LineKind)
+    /// Turn a style such as `BOLD` on or off, for the selection or for what is typed next.
+    Style(u8)
     /// Tick or untick the checklist item on the line starting here.
     Tick(u64)
     Undo
     Redo
 }
 
-pub fn Editor.from_text(text: str) -> Editor {
-    Editor { text: text.clone(), caret: text.len(), anchor: text.len() }
+pub fn Editor.from_text(text: str, spans: Vec<Span> = []) -> Editor {
+    Editor { text: text.clone(), styles: styles_of(spans, text.len()), caret: text.len(), anchor: text.len() }
 }
 
 pub fn Editor.start(e: Editor) -> u64 { if e.caret < e.anchor { e.caret } else { e.anchor } }
@@ -130,26 +170,82 @@ pub fn word_right(text: str, at: u64) -> u64 {
 priv fn Editor.remember(mut e: Editor, typing: bool) {
     if !(typing && e.typing) {
         if e.undo.len() >= UNDO_LIMIT { let _ = try e.undo.remove(0) }
-        e.undo.push(Snapshot { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+        e.undo.push(Snapshot { text: e.text.clone(), styles: e.styles.clone(), caret: e.caret, anchor: e.anchor })
     }
     e.typing = typing
     e.redo = []
 }
 
-priv fn Editor.splice(mut e: Editor, from: u64, to: u64, with: str) {
+/// Replaces `[from, to)` with text whose bytes have the given styles.
+priv fn Editor.splice(mut e: Editor, from: u64, to: u64, with: str, styles: Vec<u8>) {
     let out = e.text[0..from].clone()
     out.push(with)
     out.push(e.text[to..e.text.len()])
+    let marks: Vec<u8> = []
+    for i in 0..from { marks.push(e.styles[i]) }
+    for st in styles { marks.push(st) }
+    for i in to..e.styles.len() { marks.push(e.styles[i]) }
     e.text = move out
+    e.styles = move marks
 }
 
-priv fn Editor.put(mut e: Editor, from: u64, to: u64, with: str) {
-    e.splice(from, to, with)
+priv fn Editor.put(mut e: Editor, from: u64, to: u64, with: str, style: u8 = 0) {
+    e.splice(from, to, with, std.Vec.filled(with.len(), style))
     e.caret = snap(e.text, from + with.len())
     e.anchor = e.caret
 }
 
-priv fn Editor.enter(mut e: Editor) {
+/// The style new text gets: the one just chosen, else that of the character before it.
+pub fn Editor.typing_style(e: Editor) -> u8 {
+    if e.next_style is .Some(st) { return st }
+    let at = e.start()
+    if at > content_start(e.text, at) { return e.styles[at - 1] }
+    if at < line_end(e.text, at) { e.styles[at] } else { 0 }
+}
+
+/// The styles shared by the whole selection, or the typing style when nothing is selected.
+pub fn Editor.active_style(e: Editor) -> u8 {
+    if !e.has_selection() { return e.typing_style() }
+    let all: u8 = 15
+    let seen = false
+    let at = e.start()
+    while at < e.end() {
+        let line = line_end(e.text, at)
+        let from = content_start(e.text, at)
+        if from < at { from = at }
+        let to = if line < e.end() { line } else { e.end() }
+        for i in from..to { all = all & e.styles[i]; seen = true }
+        at = line + 1
+    }
+    if seen { all } else { 0 }
+}
+
+/// Returns true when text changed style; with no selection only the next typed text will.
+priv fn Editor.restyle(mut e: Editor, bit: u8) -> bool {
+    let on = e.active_style() & bit != 0
+    if !e.has_selection() {
+        let now = e.typing_style()
+        e.next_style = .Some(if on { now - bit } else { now | bit })
+        return false
+    }
+    e.remember(false)
+    let at = e.start()
+    let end = e.end()
+    while at < end {
+        let line = line_end(e.text, at)
+        let from = content_start(e.text, at)
+        if from < at { from = at }
+        let to = if line < end { line } else { end }
+        for i in from..to {
+            let rest = e.styles[i] & (15 - bit)
+            e.styles[i] = if on { rest } else { rest | bit }
+        }
+        at = line + 1
+    }
+    true
+}
+
+priv fn Editor.enter_line(mut e: Editor) {
     let s = line_start(e.text, e.caret)
     let end = line_end(e.text, e.caret)
     let m = marker(e.text[s..end])
@@ -166,7 +262,10 @@ priv fn Editor.enter(mut e: Editor) {
     }
     let from = e.start()
     let to = e.end()
+    // A new line carries on in the same style.
+    let style = e.typing_style()
     e.put(from, to, next)
+    e.next_style = if style != 0 { .Some(style) } else { .None }
 }
 
 priv fn Editor.mark(mut e: Editor, kind: LineKind) {
@@ -181,26 +280,36 @@ priv fn Editor.mark(mut e: Editor, kind: LineKind) {
     }
     let prefix = if all { "" } else { prefix_of(kind) }
     let out = ""
-    let first_line = true
-    for line in block.split("\n") {
-        if !first_line { out.push("\n") }
-        first_line = false
-        let m = marker(line)
+    let marks: Vec<u8> = []
+    let at = first
+    loop {
+        let end = line_end(e.text, at)
+        let m = marker(e.text[at..end])
         let keep = !all && kind is .Todo && m.kind is .Done
-        out.push(if keep { "[x] " } else { prefix })
-        out.push(line[m.len..line.len()])
+        let lead = if keep { "[x] " } else { prefix }
+        out.push(lead)
+        for _i in 0..lead.len() { marks.push(0) }
+        // Include the line break, except after the last line.
+        let to = if end < last { end + 1 } else { end }
+        out.push(e.text[at + m.len..to])
+        for i in at + m.len..to { marks.push(e.styles[i]) }
+        if end >= last { break }
+        at = end + 1
     }
     // Keep the caret the same distance from the end of the edited block.
     let tail = last - e.end()
     let multi = e.has_selection()
     let new_end = first + out.len()
-    e.splice(first, last, out)
+    e.splice(first, last, out, marks)
     e.caret = snap(e.text, new_end - tail)
     e.anchor = if multi { snap(e.text, first) } else { e.caret }
 }
 
-/// Applies one operation. Returns true when the text changed.
+/// Applies one operation. Returns true when the text or its styles changed.
 pub fn Editor.apply(mut e: Editor, op: Op) -> bool {
+    let style = e.typing_style()
+    // A style chosen for the next typed text is forgotten by anything but typing.
+    if !(op is .Style(_)) { e.next_style = .None }
     let from = e.start()
     let to = e.end()
     match op {
@@ -209,9 +318,12 @@ pub fn Editor.apply(mut e: Editor, op: Op) -> bool {
             if s.is_empty() { return false }
             // A word is one undo step.
             e.remember(!e.has_selection() && s.len() <= 4 && s != " " && s != "\n")
-            e.put(from, to, s)
+            e.put(from, to, s, style)
         }
-        .Enter => e.enter()
+        .Enter => {
+            e.next_style = .Some(style)
+            e.enter_line()
+        }
         .Backspace => {
             if e.has_selection() {
                 e.remember(false)
@@ -269,6 +381,7 @@ pub fn Editor.apply(mut e: Editor, op: Op) -> bool {
             return false
         }
         .Mark(kind) => e.mark(kind)
+        .Style(bit) => return e.restyle(bit)
         .Tick(at) => {
             let s = line_start(e.text, at)
             let m = marker(e.text[s..line_end(e.text, at)])
@@ -278,20 +391,22 @@ pub fn Editor.apply(mut e: Editor, op: Op) -> bool {
                 _ => return false
             }
             e.remember(false)
-            e.splice(s, s + 4, with)
+            e.splice(s, s + 4, with, [0, 0, 0, 0])
         }
         .Undo => {
             let .Ok(old) = try e.undo.pop() else { return false }
-            e.redo.push(Snapshot { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+            e.redo.push(Snapshot { text: e.text.clone(), styles: e.styles.clone(), caret: e.caret, anchor: e.anchor })
             e.text = old.text.clone()
+            e.styles = old.styles.clone()
             e.caret = old.caret
             e.anchor = old.anchor
             e.typing = false
         }
         .Redo => {
             let .Ok(next) = try e.redo.pop() else { return false }
-            e.undo.push(Snapshot { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+            e.undo.push(Snapshot { text: e.text.clone(), styles: e.styles.clone(), caret: e.caret, anchor: e.anchor })
             e.text = next.text.clone()
+            e.styles = next.styles.clone()
             e.caret = next.caret
             e.anchor = next.anchor
             e.typing = false
@@ -311,8 +426,8 @@ pub struct Row {
 }
 
 /// Splits text into rows no wider than `width`, breaking at spaces where possible.
-/// `advance` gives the width of one character in a line of the given kind.
-pub fn wrap(text: str, width: f32, indent: f32, advance: (u32, LineKind) -> f32) -> Vec<Row> {
+/// `advance` gives the width of one character in a line of the given kind, in the given style.
+pub fn wrap(text: str, styles: Vec<u8>, width: f32, indent: f32, advance: (u32, LineKind, u8) -> f32) -> Vec<Row> {
     let rows: Vec<Row> = []
     let at: u64 = 0
     loop {
@@ -328,7 +443,7 @@ pub fn wrap(text: str, width: f32, indent: f32, advance: (u32, LineKind) -> f32)
         while i < end {
             let d = std.text.decode_char(text, i)
             let c: u32 = d.c
-            let w = advance(c, m.kind)
+            let w = advance(c, m.kind, styles[i])
             // Trailing spaces may hang past the edge.
             if x + w > room && i > from && c != 32 {
                 let cut = if brk > from { brk } else { i }
@@ -359,13 +474,13 @@ pub fn row_of(rows: Vec<Row>, at: u64) -> u64 {
 }
 
 /// The offset in `row` whose left edge is nearest to `x`.
-pub fn offset_at(text: str, row: Row, last_of_line: bool, x: f32, advance: (u32, LineKind) -> f32) -> u64 {
+pub fn offset_at(text: str, styles: Vec<u8>, row: Row, last_of_line: bool, x: f32, advance: (u32, LineKind, u8) -> f32) -> u64 {
     let i = row.from
     let at: f32 = 0.0
     let best = i
     while i < row.to {
         let d = std.text.decode_char(text, i)
-        let w = advance(d.c, row.kind)
+        let w = advance(d.c, row.kind, styles[i])
         if x < at + w * 0.5 { return i }
         at += w
         best = i

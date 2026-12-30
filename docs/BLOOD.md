@@ -69,5 +69,10 @@ Add facts here only after running them, with the Blood version.
 - `x[a..b]` on text borrows from `x`. Add `.clone()` before changing or storing it.
 - A closure that uses outside variables can't be kept in a `let`; pass it straight to the call.
 - In simulated key releases (`WM_KEYUP`), set the released flags, or every letter is typed twice.
-- Not tried yet: `ui.desktop`, or controlling other programs (no ready-made library was
+- `ui.desktop` has no notifications or tray icon on Windows. `Projects/sticky-notes/tray.blood` does both
+  without C code: it makes a hidden window and gives Windows a `@c_fn` function to call.
+- `ui` has no italic setting. Load an italic font file into slot 16 or above with `Runner.font`.
+- A `button_box` style without `bg` is drawn white, even on a dark window.
+- To keep running with no windows, use `Runner.set_quit_policy(.Explicit)`; `sh.every` timers still fire.
+- Not tried yet: the rest of `ui.desktop`, or controlling other programs (no ready-made library was
   found; it would need calls to Windows functions through `extern service`).

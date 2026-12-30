@@ -6,7 +6,7 @@ priv fn typed(ops: Vec<Op>) -> Editor {
     e
 }
 
-priv fn ed(text: str, caret: u64) -> Editor { Editor { text: text.clone(), caret, anchor: caret } }
+priv fn ed(text: str, caret: u64) -> Editor { Editor { text: text.clone(), styles: styles_of([], text.len()), caret, anchor: caret } }
 
 test "typing, enter and lists" {
     let e = typed([.Insert("- milk"), .Enter, .Insert("eggs"), .Enter])
@@ -61,7 +61,7 @@ test "undo groups typed letters by word and redo returns them" {
 }
 
 test "marking toggles and keeps ticked items ticked" {
-    let e = Editor { text: "a\n[x] b", caret: 7, anchor: 0 }
+    let e = Editor { text: "a\n[x] b", styles: styles_of([], 7), caret: 7, anchor: 0 }
     let _ = e.apply(.Mark(.Todo))
     assert e.text == "[ ] a\n[x] b"
     let _ = e.apply(.Mark(.Todo))
@@ -87,27 +87,29 @@ test "caret never lands inside a hidden marker" {
     assert word_left("- foo bar", 9) == 6
 }
 
-priv fn ten(_c: u32, _k: LineKind) -> f32 { 10.0 }
+priv fn ten(_c: u32, _k: LineKind, _st: u8) -> f32 { 10.0 }
+priv fn plain(text: str) -> Vec<u8> { styles_of([], text.len()) }
 
 test "wrap breaks at spaces and splits long words" {
-    let rows = wrap("aaa bbb\n\nabcdefgh", 50.0, 20.0, ten)
+    let rows = wrap("aaa bbb\n\nabcdefgh", plain("aaa bbb\n\nabcdefgh"), 50.0, 20.0, ten)
     assert rows.len() == 5
     assert rows[0].from == 0 && rows[0].to == 4 && rows[1].from == 4 && rows[1].to == 7
     assert rows[2].from == 8 && rows[2].to == 8
     assert rows[3].from == 9 && rows[3].to == 14 && rows[4].to == 17 && !rows[4].first
     assert row_of(rows, 4) == 1 && row_of(rows, 3) == 0 && row_of(rows, 8) == 2
-    assert offset_at("aaa bbb", rows[1], true, 14.0, ten) == 5
-    assert offset_at("aaa bbb", rows[1], true, 99.0, ten) == 7
-    assert offset_at("aaa bbb", rows[0], false, 99.0, ten) == 3
+    assert offset_at("aaa bbb", plain("aaa bbb"), rows[1], true, 14.0, ten) == 5
+    assert offset_at("aaa bbb", plain("aaa bbb"), rows[1], true, 99.0, ten) == 7
+    assert offset_at("aaa bbb", plain("aaa bbb"), rows[0], false, 99.0, ten) == 3
 }
 
 test "random edits keep the caret valid and undo restores the start" (seed: u64, mut random: std.Tape) {
-    let e = Editor.from_text("- one\n[ ] tw\u{00E9}\n# three")
+    let e = Editor.from_text("- one\n[ ] tw\u{00E9}\n# three", [Span { from: 2, to: 5, style: ITALIC }])
     let before = e.text.clone()
+    let marks = e.styles.clone()
     let changes: u64 = 0
     for _i in 0..40u64 {
         let at = random.pick(e.text.len() + 2)
-        let op: Op = match random.pick(10) {
+        let op: Op = match random.pick(12) {
             0 => .Insert("x")
             1 => .Insert("- \u{1F600}\nq")
             2 => .Enter
@@ -117,16 +119,21 @@ test "random edits keep the caret valid and undo restores the start" (seed: u64,
             6 => .MoveTo { at, extend: true }
             7 => .Mark(.Todo)
             8 => .DeleteWord
+            9 => .Style(BOLD)
+            10 => .Style(UNDERLINE)
             _ => .Mark(.Bullet)
         }
         if e.apply(op) { changes += 1 }
         assert e.caret <= e.text.len() && e.anchor <= e.text.len()
         assert e.text.is_char_boundary(e.caret) && e.text.is_char_boundary(e.anchor)
-        let rows = wrap(e.text, 60.0, 20.0, ten)
+        assert e.styles.len() == e.text.len()
+        // Styles never split a character, so they survive being saved.
+        assert styles_of(spans_of(e.styles), e.text.len()) == e.styles
+        let rows = wrap(e.text, e.styles, 60.0, 20.0, ten)
         assert rows[rows.len() - 1].to == e.text.len()
     }
     for _i in 0..changes { let _ = e.apply(.Undo) }
-    assert e.text == before
+    assert e.text == before && e.styles == marks
 }
 
 test "titles, previews, tags, progress and search" {
@@ -194,4 +201,89 @@ test "a damaged file is kept and the backup is used" {
 test "files from other versions still load" {
     let lib = std.json.decode<Library>("{\"notes\":[{\"id\":4,\"text\":\"hi\",\"future\":true}]}")?
     assert lib.notes[0].text == "hi" && lib.notes[0].w == 300.0
+}
+
+test "styling a selection toggles and skips hidden markers" {
+    let e = Editor { text: "ab\n- cd", styles: styles_of([], 7), caret: 7, anchor: 0 }
+    assert e.apply(.Style(BOLD))
+    assert spans_of(e.styles) == [Span { from: 0, to: 2, style: BOLD }, Span { from: 5, to: 7, style: BOLD }]
+    assert e.active_style() == BOLD
+    let _ = e.apply(.Style(ITALIC))
+    let _ = e.apply(.Style(BOLD))
+    assert e.active_style() == ITALIC
+    let _ = e.apply(.Undo)
+    assert e.active_style() == BOLD | ITALIC
+}
+
+test "a style chosen while typing covers what follows and carries to the next line" {
+    let e = typed([.Insert("a ")])
+    assert !e.apply(.Style(BOLD))
+    let _ = e.apply(.Insert("b"))
+    let _ = e.apply(.Insert("c"))
+    let _ = e.apply(.Enter)
+    let _ = e.apply(.Insert("d"))
+    assert spans_of(e.styles) == [Span { from: 2, to: 4, style: BOLD }, Span { from: 5, to: 6, style: BOLD }]
+    let _ = e.apply(.Style(BOLD))
+    let _ = e.apply(.Insert("e"))
+    assert e.styles[6] == 0
+}
+
+test "making a checklist keeps the text's styles" {
+    let e = Editor.from_text("ab\ncd", [Span { from: 3, to: 5, style: STRIKE }])
+    e.anchor = 0
+    let _ = e.apply(.Mark(.Todo))
+    assert e.text == "[ ] ab\n[ ] cd" && spans_of(e.styles) == [Span { from: 11, to: 13, style: STRIKE }]
+}
+
+test "damaged style data cannot break a note" {
+    let e = Editor.from_text("\u{00E9}x", [Span { from: 1, to: 99, style: 255 }, Span { from: 9, to: 2, style: 1 }])
+    assert e.styles.len() == 3
+    assert run_end(e.text, e.styles, 0, 3) == 2
+}
+
+test "export writes styles as Markdown" {
+    let lib = Library {}
+    let _ = lib.add(1, 0)
+    lib.notes[0].text = "[ ] buy milk now"
+    lib.notes[0].styles = [Span { from: 4, to: 8, style: BOLD }, Span { from: 8, to: 12, style: ITALIC | UNDERLINE }]
+    assert lib.to_markdown().contains("- [ ] **buy** *<u>milk</u>* now\n")
+}
+
+// 2026-12-30 is a Wednesday. 20817 days after 1970-01-01.
+priv const DAY: i64 = 86400
+priv const NOW: i64 = 20817 * 86400 + 15 * 3600
+
+test "reminder times are understood" {
+    let today = 20817 * DAY
+    let cases: Vec<(str, i64)> = [
+        ("16:30", today + 16 * 3600 + 1800), ("9:00", today + DAY + 9 * 3600), ("4pm", today + 16 * 3600)
+        ("4:15 PM", today + 16 * 3600 + 900), ("12am", today + DAY), ("tomorrow", today + DAY + 9 * 3600)
+        ("tomorrow 8:05", today + DAY + 8 * 3600 + 300), ("in 20 min", NOW + 1200), ("2 hours", NOW + 7200)
+        ("fri 10:00", today + 2 * DAY + 10 * 3600), ("wed 9:00", today + 7 * DAY + 9 * 3600)
+        ("2027-01-05 7:30", today + 6 * DAY + 7 * 3600 + 1800)
+    ]
+    for (text, want) in cases { assert parse_when(text, NOW) == .Some(want) }
+    for bad in ["", "soon", "25:00", "9:75", "13pm", "today 9:00", "2020-01-01", "2027-02-30", "in x min", "9:00 9:00", "in 99999999999999999999 min"] {
+        assert parse_when(bad, NOW) is .None
+    }
+}
+
+test "reminder times read naturally" {
+    assert when_text(NOW + 600, NOW) == "today 15:10"
+    assert when_text(NOW + DAY, NOW) == "tomorrow 15:00"
+    assert when_text(NOW + 6 * DAY, NOW) == "2027-01-05 15:00"
+}
+
+test "styles and reminders survive saving" {
+    provide { std.sys.MemFs } {
+        let lib = Library {}
+        let _ = lib.add(5, 2)
+        lib.notes[0].text = "bold"
+        lib.notes[0].styles = [Span { from: 0, to: 4, style: BOLD }]
+        lib.notes[0].remind_s = 99
+        std.sys.Fs.make_dir_all("data")?
+        save("data", lib)?
+        let .Good(back) = load("data", 2)? else { assert false; return }
+        assert back == lib
+    }
 }

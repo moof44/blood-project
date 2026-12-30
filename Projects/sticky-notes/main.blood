@@ -10,6 +10,19 @@ priv fn data_dir() -> str needs { std.sys.Env } {
     std.path.join(std.sys.Env.var("APPDATA") ?? ".", "StickyPad")
 }
 
+/// How far the user's clock is ahead of UTC at this moment, in seconds.
+priv fn offset_s(at_s: i64) -> i64 needs { std.sys.Clock } {
+    let t = std.time.local(std.time.Timestamp { ns: at_s * 1_000_000_000 }) catch { std.sys.IoError { .. } => return 0 }
+    let day = std.time.days_from_civil(t.date) * 86400
+    day + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64() - at_s
+}
+
+/// The moment the user's clock shows `local_s`, allowing for daylight saving starting before then.
+priv fn from_local(local_s: i64, now_s: i64) -> i64 needs { std.sys.Clock } {
+    let guess = local_s - offset_s(now_s)
+    local_s - offset_s(guess)
+}
+
 priv fn wall_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
 
 /// Copies native window positions into the notes and applies always-on-top.
@@ -17,12 +30,16 @@ priv fn sync_windows(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.Wi
     for i in 0..s.panes.len() {
         let id = s.panes[i].id
         let .Some(n) = s.lib.index(id) else { continue }
-        let want = s.lib.notes[n].on_top
+        // A due reminder stays above other windows until it is answered.
+        let ringing = s.lib.notes[n].ringing
+        let want = s.lib.notes[n].on_top || ringing
         let set_level = s.panes[i].level != .Some(want)
         let at: Option<(f32, f32)> = .None
         let open = r.with_window(.Note(id)) { mut w =>
             if set_level { let _ = w.set_window_level(if want { .Floating } else { .Normal }) }
             at = w.panel_origin()
+            // Bring a minimised note back when its reminder becomes due.
+            if set_level && ringing && at is .Some((x, _)) && x < -20000.0 { w.set_visible(true) }
         }
         if !open { continue }
         s.panes[i].level = .Some(want)
@@ -38,7 +55,7 @@ priv fn sync_windows(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.Wi
     }
 }
 
-priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs { ui.WindowHost, std.sys.Fs } {
+priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
     let jobs = std.mem.replace(mut s.jobs, [])
     for job in jobs {
         match job {
@@ -66,6 +83,15 @@ priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs {
                 let shown = r.with_window(win) { mut w => w.set_visible(true) }
                 if !shown { s.jobs.push(.Raise(win)) }
             }
+            .Remind { id, local_s } => {
+                if s.lib.index(id) is .Some(i) {
+                    s.lib.notes[i].remind_s = from_local(local_s, s.now_s)
+                    s.lib.notes[i].remind_local_s = local_s
+                    s.lib.notes[i].ringing = false
+                    s.dirty = true
+                    r.invalidate(.Note(id))
+                }
+            }
             .Export => {
                 s.status = try {
                     let path = export(dir, s.lib)?
@@ -76,6 +102,30 @@ priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs {
         }
     }
     if !s.jobs.is_empty() { r.wake_now() }
+}
+
+/// Announces due reminders and keeps the icon near the clock while any are waiting or unanswered.
+priv fn run_reminders(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut tray: Tray) needs { Win32 } {
+    let due = s.ring_due()
+    let waiting = s.waiting()
+    let ringing: Option<u64> = .None
+    for n in s.lib.notes { if n.ringing { ringing = .Some(n.id) } }
+    if waiting == 0 && ringing is .None { tray.hide(); return }
+    let _ = tray.show(if waiting == 0 { "StickyPad" } else if waiting == 1 { "StickyPad: 1 reminder waiting" } else { "StickyPad: ${waiting} reminders waiting" })
+    for id in due {
+        if s.lib.index(id) is .Some(i) {
+            // The note itself opens too, so nothing is lost if Windows holds the notification back.
+            let _ = tray.notify("Reminder: ${title_of(s.lib.notes[i].text)}", preview_of(s.lib.notes[i].text))
+        }
+        r.invalidate(.Note(id))
+    }
+    if !(tray.clicked() is .None) {
+        match ringing {
+            .Some(id) => s.jobs.push(.Raise(.Note(id)))
+            .None => { s.list_open = true; s.jobs.push(.Raise(.List)) }
+        }
+    }
+    if !due.is_empty() || !s.jobs.is_empty() { r.wake_now() }
 }
 
 priv fn save_now(mut s: State, dir: str) needs { std.sys.Fs } {
@@ -92,7 +142,7 @@ priv fn save_now(mut s: State, dir: str) needs { std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, Win32, TrayCallback } {
         let dir = data_dir()
         let ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
         if !ready { std.sys.Stdio.eprintln("StickyPad: cannot create $dir"); return 1 }
@@ -127,13 +177,23 @@ pub fn main() -> u8 {
             }
         }
         let s = State.start(move lib, wall_s())
+        s.local_s = s.now_s + offset_s(s.now_s)
         if !status.is_empty() { s.status = status; s.list_open = true }
 
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
+        // The loop below decides when to stop: waiting reminders keep the app running.
+        r.set_quit_policy(.Explicit)
+        let fonts = std.path.join(std.sys.Env.var("SystemRoot") ?? "C:\\Windows", "Fonts")
+        r.font(FACE_ITALIC, std.path.join(fonts, "segoeuii.ttf"))
+        r.font(FACE_BOLD_ITALIC, std.path.join(fonts, "segoeuiz.ttf"))
+        let tray = Tray.open()
+        defer tray.close()
         let saved_s: i64 = 0
         while r.next(mut s, shell, draw, update) {
             s.now_s = wall_s()
+            s.local_s = s.now_s + offset_s(s.now_s)
+            run_reminders(mut r, mut s, mut tray)
             sync_windows(mut r, mut s)
             run_jobs(mut r, mut s, dir)
             if s.dirty && s.now_s != saved_s {
@@ -146,7 +206,7 @@ pub fn main() -> u8 {
                 s.jobs.push(.Raise(.List))
                 r.wake_now()
             }
-            if s.panes.is_empty() && !s.list_open { break }
+            if s.panes.is_empty() && !s.list_open && s.waiting() == 0 { break }
         }
         save_now(mut s, dir)
         if s.dirty { 1 } else { 0 }
