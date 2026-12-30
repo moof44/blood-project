@@ -26,7 +26,14 @@ the user asks for it and it is recorded here.
   optional system tray & Start with Windows, `firebase*.json` port/launcher preview (v2-ready), and
   JSON AI CLI (`WorkDeck.exe ai ...`) with workspace skill (`.agents/skills/workdeck/SKILL.md`).
   All 10 unit tests, 21 live CLI checks, and 7 live UI Automation checks pass on isolated synthetic
-  workspaces. Ready for user trial before v2 (service launcher, live port map, tray guard, backups).
+  workspaces (committed and pushed on `main` at `506c08e`).
+- WorkDeck v2 is built and verified in `Projects/workdeck` (`WorkDeck.exe`, [decision](decisions/2026-12-30-workdeck-v2.md),
+  [SPEC_V2.md](../Projects/workdeck/SPEC_V2.md)), adding Live Port Map (`std.sys.Net` 50 ms localhost
+  TCP probes + conflict detection), Service Launcher & Job-Object Supervisor (`services.json`, 3 modes
+  including `script_pair` for Apex Compass, 3-restarts/hr circuit breaker, log tail viewer, tray alerts),
+  Rotating Local Backups (`backups.json` with hardcoded secret/bloat exclusions), and Live AI Inbox
+  (`WorkDeck.exe ai ports|services|start|stop|restart|logs|backup`). All 15 unit tests, 21 live CLI
+  checks, 7 live UI checks, and 16 live v2 checks pass on isolated synthetic workspaces.
 - Blood **v0.0.27** is installed and works on the user's PC (details below).
 
 ## Layout

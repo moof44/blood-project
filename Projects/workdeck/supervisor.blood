@@ -1,0 +1,423 @@
+/// Process supervisor for WorkDeck v2 (`std.sys.spawn_io` Windows Job Objects, log rotation,
+/// non-blocking stdout draining, and 3-restarts/hour circuit breaker).
+namespace workdeck
+
+pub const LOGS_DIR: str = "logs"
+priv const MAX_RESTARTS_PER_HOUR: u64 = 3
+
+pub struct SupervisorAlert {
+    pub title: str = ""
+    pub body: str = ""
+}
+
+/// Pure circuit-breaker check: keeps timestamps within the last 3600s and allows a restart only if < 3.
+pub fn allow_restart(mut times: Vec<i64>, now_s: i64) -> bool {
+    let recent: Vec<i64> = []
+    for t in times {
+        if now_s >= t && (now_s - t) < 3600 { recent.push(t) }
+    }
+    if recent.len() >= MAX_RESTARTS_PER_HOUR {
+        times = move recent
+        return false
+    }
+    recent.push(now_s)
+    times = move recent
+    true
+}
+
+priv fn recent_restart_count(times: Vec<i64>, now_s: i64) -> u64 {
+    let n: u64 = 0
+    for t in times {
+        if now_s >= t && (now_s - t) < 3600 { n += 1 }
+    }
+    n
+}
+
+pub fn service_log_path(data_dir: str, id: str) -> str {
+    std.path.join(std.path.join(data_dir, LOGS_DIR), "${id}.log")
+}
+
+/// Rotates `<id>.log` to `<id>.prev.log` before a fresh start.
+priv fn rotate_log(data_dir: str, id: str) needs { std.sys.Fs } {
+    let ldir = std.path.join(data_dir, LOGS_DIR)
+    let _ = try std.sys.Fs.make_dir_all(ldir)
+    let cur = std.path.join(ldir, "${id}.log")
+    let prev = std.path.join(ldir, "${id}.prev.log")
+    if (std.sys.Fs.exists(cur) ?? false) {
+        let _ = try std.sys.Fs.remove(prev)
+        let _ = try std.sys.Fs.rename(cur, prev)
+    }
+}
+
+/// Appends raw bytes to a service log file.
+priv fn append_log(path: str, bytes: [u8]) needs { std.sys.Fs } {
+    if bytes.len() == 0 { return }
+    let existing = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+    for b in bytes { existing.push(b) }
+    let _ = try std.sys.Fs.write(path, existing)
+}
+
+/// Reads the last `max_lines` lines of a service log file.
+pub fn tail_log(data_dir: str, id: str, max_lines: u64) -> Vec<str> needs { std.sys.Fs } {
+    let path = service_log_path(data_dir, id)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    let lines = raw.lines()
+    let start = if lines.len() > max_lines { lines.len() - max_lines } else { 0 }
+    let out: Vec<str> = []
+    for i in start..lines.len() { out.push(lines[i].clone()) }
+    out
+}
+
+priv struct ManagedEntry {
+    pub id: str
+    pub child: Option<std.sys.IoChild>
+    pub state: ServiceState
+    pub pid: u32 = 0
+    pub started_s: i64 = 0
+    pub last_exit_code: i32 = 0
+    pub restarts: Vec<i64> = []
+    pub stopping: bool = false
+    pub last_error: str = ""
+}
+
+pub struct Supervisor {
+    priv entries: Vec<ManagedEntry> = []
+}
+
+pub fn Supervisor.new() -> Supervisor { Supervisor {} }
+
+priv fn Supervisor.index(sup: Supervisor, id: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(id)
+    for i in 0..sup.entries.len() {
+        if std.text.ascii_lower_str(sup.entries[i].id) == want { return .Some(i) }
+    }
+    .None
+}
+
+priv fn abort_opt(move old: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move old {
+        .Some(c) => c.abort()
+        .None => {}
+    }
+}
+
+priv fn set_child(mut slot: Option<std.sys.IoChild>, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, move next)
+    abort_opt(move old)
+}
+
+priv fn detach_or_abort(move c: std.sys.IoChild) needs { std.sys.Process } {
+    let res = c.detach()
+    match move res {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child, .. }) => child.abort()
+    }
+}
+
+priv fn build_command(program: str, args: Vec<str>, cwd: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+priv fn spawn_managed_child(def: ServiceDef) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = build_command(def.start_program, def.start_args, def.cwd)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return .Err("Failed to launch ${def.start_program}")
+    }
+    .Ok(move child)
+}
+
+/// Starts a configured service by `def`. Returns `.Ok(message)` or `.Err(reason)`.
+pub fn Supervisor.start(mut sup: Supervisor, def: ServiceDef, data_dir: str, now_s: i64) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Shell32 } {
+    if def.mode == "detached" {
+        if shell_open(def.start_program) { return .Ok("Launched ${def.name}.") }
+        return .Err("Could not launch ${def.start_program}")
+    }
+
+    if def.mode == "script_pair" {
+        let cmd = build_command(def.start_program, def.start_args, def.cwd)
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Null
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: false
+            detached: true
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            std.sys.IoError { .. } => return .Err("Could not run start script for ${def.name}")
+        }
+        detach_or_abort(move child)
+        return .Ok("Started ${def.name} via launcher script.")
+    }
+
+    // Managed mode: abort any existing handle first.
+    let _ = sup.stop(def, data_dir)
+    rotate_log(data_dir, def.id)
+
+    let child = match spawn_managed_child(def) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e)
+    }
+    let pid = child.pid()
+    match sup.index(def.id) {
+        .Some(i) => {
+            set_child(mut sup.entries[i].child, .Some(move child))
+            sup.entries[i].state = .Running
+            sup.entries[i].pid = pid
+            sup.entries[i].started_s = now_s
+            sup.entries[i].stopping = false
+            sup.entries[i].last_error = ""
+        }
+        .None => sup.entries.push(ManagedEntry {
+            id: def.id.clone()
+            child: .Some(move child)
+            state: .Running
+            pid
+            started_s: now_s
+            stopping: false
+            last_error: ""
+        })
+    }
+    .Ok("Started ${def.name} (PID $pid).")
+}
+
+/// Stops a service cleanly (Job Object `abort()` for managed; stop script for `script_pair`).
+pub fn Supervisor.stop(mut sup: Supervisor, def: ServiceDef, _data_dir: str) -> Result<str, str> needs { std.sys.Process } {
+    if def.mode == "detached" {
+        return .Ok("${def.name} is a detached app; close it from its own window.")
+    }
+    if def.mode == "script_pair" {
+        if def.stop_program.is_empty() { return .Err("No stop script configured for ${def.name}") }
+        let cmd = build_command(def.stop_program, def.stop_args, def.cwd)
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Null
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: false
+            detached: true
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            std.sys.IoError { .. } => return .Err("Could not run stop script for ${def.name}")
+        }
+        detach_or_abort(move child)
+        return .Ok("Stopping ${def.name} via stop script (saving data first).")
+    }
+
+    if sup.index(def.id) is .Some(i) {
+        sup.entries[i].stopping = true
+        let old = std.mem.replace(mut sup.entries[i].child, .None)
+        match move old { .Some(c) => c.abort(), .None => {} }
+        sup.entries[i].state = .Stopped
+        sup.entries[i].pid = 0
+        return .Ok("Stopped ${def.name}.")
+    }
+    .Ok("${def.name} is already stopped.")
+}
+
+/// Polls all managed children non-blockingly, drains output to logs, and handles circuit-breaker restarts.
+pub fn Supervisor.tick(mut sup: Supervisor, cfg: ServicesConfig, data_dir: str, now_s: i64) -> Vec<SupervisorAlert> needs { std.sys.Process, std.sys.Fs } {
+    let alerts: Vec<SupervisorAlert> = []
+    for i in 0..sup.entries.len() {
+        let id = sup.entries[i].id.clone()
+        let log_path = service_log_path(data_dir, id)
+        let exited: Option<std.sys.Exit> = .None
+        let taken = std.mem.replace(mut sup.entries[i].child, .None)
+        match move taken {
+            .Some(c) => {
+                let child = move c
+                let buf = std.bytes.Bytes.new()
+                let n = child.read_stdout_within(mut buf, 5_000_000) catch { std.sys.IoError { .. } => 0 }
+                if n > 0 { append_log(log_path, buf.view_of()) }
+                exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
+                if exited is .Some(_) {
+                    let _ = try child.close_exit()
+                } else {
+                    set_child(mut sup.entries[i].child, .Some(move child))
+                }
+            }
+            .None => {}
+        }
+        if exited is .Some(ex) {
+            let code: i32 = match ex {
+                .Code { code } => code.to_i32()
+                .Signal { number } => 0 - number.to_i32()
+                .Unknown => -1
+            }
+            sup.entries[i].last_exit_code = code
+            sup.entries[i].pid = 0
+
+            if sup.entries[i].stopping {
+                sup.entries[i].state = .Stopped
+                sup.entries[i].stopping = false
+                continue
+            }
+
+            let def_opt = find_service(cfg, id)
+            let oneshot = match def_opt { .Some(d) => d.oneshot, .None => false }
+            let auto_r = match def_opt { .Some(d) => d.auto_restart, .None => false }
+            let disp_name = match def_opt { .Some(d) => d.name.clone(), .None => id.clone() }
+
+            if oneshot {
+                if code == 0 {
+                    sup.entries[i].state = .Completed
+                    sup.entries[i].last_error = ""
+                } else {
+                    sup.entries[i].state = .Faulted
+                    sup.entries[i].last_error = "Exited with code $code"
+                    alerts.push(SupervisorAlert { title: "WorkDeck: $disp_name failed", body: "Task exited with code $code. Check log." })
+                }
+            } else if auto_r && def_opt is .Some(def) {
+                if allow_restart(mut sup.entries[i].restarts, now_s) {
+                    match spawn_managed_child(def) {
+                        .Ok(nc) => {
+                            let npid = nc.pid()
+                            set_child(mut sup.entries[i].child, .Some(move nc))
+                            sup.entries[i].pid = npid
+                            sup.entries[i].state = .Running
+                            sup.entries[i].started_s = now_s
+                            sup.entries[i].last_error = "Auto-restarted after exit $code"
+                        }
+                        .Err(e) => {
+                            sup.entries[i].state = .Faulted
+                            sup.entries[i].last_error = e.clone()
+                            alerts.push(SupervisorAlert { title: "WorkDeck: $disp_name stopped", body: e })
+                        }
+                    }
+                } else {
+                    sup.entries[i].state = .Faulted
+                    sup.entries[i].last_error = "Restart limit reached (3/hour). Manual check needed."
+                    alerts.push(SupervisorAlert { title: "WorkDeck: $disp_name faulted", body: "Crashed 3 times in an hour; auto-restart paused." })
+                }
+            } else {
+                sup.entries[i].state = if code == 0 { .Stopped } else { .Faulted }
+                sup.entries[i].last_error = if code == 0 { "" } else { "Exited with code $code" }
+                if code != 0 {
+                    alerts.push(SupervisorAlert { title: "WorkDeck: $disp_name stopped", body: "Exited with code $code." })
+                }
+            }
+        }
+    }
+    alerts
+}
+
+/// Builds the serializable runtime status list for all services in `cfg` using live port map `pm`.
+pub fn Supervisor.snapshot_runtimes(sup: Supervisor, cfg: ServicesConfig, pm: PortMapSnapshot, data_dir: str, now_s: i64) -> Vec<ServiceRuntime> {
+    let out: Vec<ServiceRuntime> = []
+    for def in cfg.services {
+        let rt = ServiceRuntime {
+            id: def.id.clone()
+            name: def.name.clone()
+            project: def.project.clone()
+            mode: def.mode.clone()
+            open_url: def.open_url.clone()
+            log_path: service_log_path(data_dir, def.id)
+            ports_total: def.health_ports.len()
+        }
+        let up: u64 = 0
+        for hp in def.health_ports {
+            for lp in pm.ports {
+                if lp.port == hp && lp.listening { up += 1; break }
+            }
+        }
+        rt.ports_up = up
+
+        if def.mode == "managed" {
+            if sup.index(def.id) is .Some(i) {
+                rt.state = sup.entries[i].state
+                rt.pid = sup.entries[i].pid
+                rt.started_s = sup.entries[i].started_s
+                rt.last_exit_code = sup.entries[i].last_exit_code
+                rt.restarts_in_hour = recent_restart_count(sup.entries[i].restarts, now_s)
+                rt.last_error = sup.entries[i].last_error.clone()
+            } else if rt.ports_total > 0 && rt.ports_up > 0 {
+                rt.state = .Running
+            }
+        } else if def.mode == "script_pair" {
+            if rt.ports_total > 0 && rt.ports_up == rt.ports_total {
+                rt.state = .Running
+            } else if rt.ports_up > 0 {
+                rt.state = .Starting
+            } else {
+                rt.state = .Stopped
+            }
+        }
+        out.push(rt)
+    }
+    out
+}
+
+/// Aborts all managed children without consuming `sup`.
+pub fn Supervisor.stop_all(mut sup: Supervisor) needs { std.sys.Process } {
+    for i in 0..sup.entries.len() {
+        sup.entries[i].stopping = true
+        let old = std.mem.replace(mut sup.entries[i].child, .None)
+        abort_opt(move old)
+        sup.entries[i].state = .Stopped
+        sup.entries[i].pid = 0
+    }
+}
+
+/// Consumes `sup` and aborts every managed child process tree (required by Blood's linear checker).
+pub fn Supervisor.close(move sup: Supervisor) needs { std.sys.Process } {
+    std.Vec.drain_with(move sup.entries) { move e => abort_opt(move e.child) }
+}
+
+test "circuit breaker allows 3 restarts per hour then blocks" {
+    let times: Vec<i64> = []
+    assert allow_restart(mut times, 1000)
+    assert allow_restart(mut times, 1100)
+    assert allow_restart(mut times, 1200)
+    assert !allow_restart(mut times, 1300)
+    // After 1 hour passes from the oldest restart, a new restart is allowed.
+    assert allow_restart(mut times, 4700)
+}
+
+test "supervisor spawns dummy child, drains log, and stops cleanly" {
+    provide { std.sys.Host, Shell32 } {
+        let tmp = std.r#test.TempDir.with_prefix("workdeck_sup_")?
+        defer { let _ = try tmp.close() }
+        let dir = tmp.path().clone()
+
+        let def = ServiceDef {
+            id: "dummy"
+            name: "Dummy"
+            mode: "managed"
+            cwd: dir.clone()
+            start_program: "powershell.exe"
+            start_args: ["-NoProfile", "-Command", "Write-Output 'SUPERVISOR_OK'; Start-Sleep -Seconds 30"]
+        }
+        let cfg = ServicesConfig { version: 1, services: [def.clone()] }
+        let sup = Supervisor.new()
+        defer sup.close()
+
+        let res = sup.start(def, dir, 1000)
+        assert res.is_ok()
+        // Poll pipe events (5 ms each in tick) until stdout arrives; no sleep needed.
+        for _i in 0..400u64 {
+            let _ = sup.tick(cfg, dir, 1001)
+            let lines = tail_log(dir, "dummy", 10)
+            if !lines.is_empty() { break }
+        }
+        let lines = tail_log(dir, "dummy", 10)
+        assert !lines.is_empty()
+        assert lines[0].contains("SUPERVISOR_OK")
+
+        let stopped = sup.stop(def, dir)
+        assert stopped.is_ok()
+    }
+}

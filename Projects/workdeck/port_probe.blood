@@ -1,0 +1,176 @@
+/// Live localhost TCP port probing (`std.sys.Net`) and port conflict detection.
+namespace workdeck
+
+/// Probes `127.0.0.1:<port>` with a 50 ms timeout. Strictly local, never outbound.
+pub fn probe_localhost(port: u16) -> bool needs { std.sys.Net } {
+    if port == 0 { return false }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }
+    let to = std.os.Timespec { sec: 0, nsec: 50_000_000 }
+    let fd = std.sys.Net.connect(addr, .Some(to)) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// Collects all unique configured ports from `snap` (active projects) and `svcs`, and detects conflicts.
+pub fn collect_configured_ports(snap: Snapshot, svcs: ServicesConfig) -> PortMapSnapshot {
+    let entries: Vec<LivePort> = []
+    let owners_by_port: Map<u64, Vec<str>> = Map.new()
+
+    for p in snap.projects {
+        if !(p.state is .Active) { continue }
+        for pt in p.ports {
+            if pt.port == 0 || pt.port > 65535 { continue }
+            let owners = owners_by_port.lookup(pt.port) ?? []
+            if !owners.contains(p.name) { owners.push(p.name.clone()) }
+            owners_by_port.insert(pt.port, move owners)
+
+            let seen = false
+            for i in 0..entries.len() {
+                if entries[i].port == pt.port && entries[i].project == p.name { seen = true; break }
+            }
+            if !seen {
+                entries.push(LivePort {
+                    port: pt.port
+                    service: pt.service.clone()
+                    project: p.name.clone()
+                    source: pt.source.clone()
+                })
+            }
+        }
+    }
+
+    for svc in svcs.services {
+        let owner = if svc.project.is_empty() { svc.name.clone() } else { svc.project.clone() }
+        for port in svc.health_ports {
+            if port == 0 || port > 65535 { continue }
+            let owners = owners_by_port.lookup(port) ?? []
+            if !owners.contains(owner) { owners.push(owner.clone()) }
+            owners_by_port.insert(port, move owners)
+
+            let seen = false
+            for i in 0..entries.len() {
+                if entries[i].port == port && entries[i].project == owner { seen = true; break }
+            }
+            if !seen {
+                entries.push(LivePort {
+                    port
+                    service: svc.name.clone()
+                    project: owner.clone()
+                    source: "services.json"
+                })
+            }
+        }
+    }
+
+    let conflicts: Vec<PortConflict> = []
+    let conflict_ports: Set<u64> = Set.new()
+    for i in 0..entries.len() {
+        let pnum = entries[i].port
+        let owners = owners_by_port.lookup(pnum) ?? []
+        if owners.len() > 1 {
+            entries[i].conflict = true
+            entries[i].owners = owners.clone()
+            if conflict_ports.insert(pnum) {
+                conflicts.push(PortConflict { port: pnum, owners: move owners })
+            }
+        } else {
+            entries[i].owners = move owners
+        }
+    }
+
+    entries.sort_by { a, b =>
+        if a.port != b.port {
+            if a.port < b.port { .Less } else { .Greater }
+        } else {
+            let la = std.text.ascii_lower_str(a.project)
+            let lb = std.text.ascii_lower_str(b.project)
+            if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+        }
+    }
+    conflicts.sort_by { a, b => if a.port < b.port { .Less } else if a.port > b.port { .Greater } else { .Equal } }
+
+    PortMapSnapshot { checked_at_s: 0, ports: move entries, conflicts: move conflicts }
+}
+
+/// Probes every port in `pm` synchronously (used by CLI and unit tests).
+pub fn probe_port_map(mut pm: PortMapSnapshot, now_s: i64) needs { std.sys.Net } {
+    let cache: Map<u64, bool> = Map.new()
+    for i in 0..pm.ports.len() {
+        let pnum = pm.ports[i].port
+        let up = match cache.lookup(pnum) {
+            .Some(v) => v
+            .None => {
+                let v = probe_localhost(pnum.to_u16())
+                cache.insert(pnum, v)
+                v
+            }
+        }
+        pm.ports[i].listening = up
+    }
+    pm.checked_at_s = now_s
+}
+
+/// Incremental 1-port-per-tick prober so the GUI never stalls.
+pub struct PortProbeJob {
+    pub active: bool = false
+    pub index: u64 = 0
+    pub now_s: i64 = 0
+    pub cache: Map<u64, bool> = Map.new()
+    pub map: PortMapSnapshot = PortMapSnapshot {}
+}
+
+pub fn PortProbeJob.start(snap: Snapshot, svcs: ServicesConfig, now_s: i64) -> PortProbeJob {
+    let pm = collect_configured_ports(snap, svcs)
+    let act = !pm.ports.is_empty()
+    PortProbeJob { active: act, index: 0, now_s, map: pm }
+}
+
+pub fn PortProbeJob.step(mut job: PortProbeJob) -> bool needs { std.sys.Net } {
+    if !job.active || job.index >= job.map.ports.len() {
+        job.active = false
+        job.map.checked_at_s = job.now_s
+        return true
+    }
+    let pnum = job.map.ports[job.index].port
+    let up = match job.cache.lookup(pnum) {
+        .Some(v) => v
+        .None => {
+            let v = probe_localhost(pnum.to_u16())
+            job.cache.insert(pnum, v)
+            v
+        }
+    }
+    job.map.ports[job.index].listening = up
+    job.index += 1
+    if job.index >= job.map.ports.len() {
+        job.active = false
+        job.map.checked_at_s = job.now_s
+        return true
+    }
+    false
+}
+
+test "port conflict detection and live localhost probe" {
+    provide { std.sys.Host } {
+        let p1 = Project { name: "app-a", state: .Active, ports: [PortInfo { service: "firestore", port: 8080, source: "firebase.json" }] }
+        let p2 = Project { name: "app-b", state: .Active, ports: [PortInfo { service: "firestore", port: 8080, source: "firebase.json" }, PortInfo { service: "ui", port: 4000, source: "firebase.json" }] }
+        let snap = Snapshot { projects: [p1, p2] }
+        let pm = collect_configured_ports(snap, ServicesConfig {})
+        assert pm.ports.len() == 3
+        assert pm.conflicts.len() == 1
+        assert pm.conflicts[0].port == 8080
+        assert pm.conflicts[0].owners.len() == 2
+
+        let port: u16 = 0
+        let open_now = false
+        {
+            let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
+            let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            port = std.sys.Net.local_port(listener)?
+            open_now = probe_localhost(port)
+        }
+        assert open_now
+        assert !probe_localhost(port)
+    }
+}

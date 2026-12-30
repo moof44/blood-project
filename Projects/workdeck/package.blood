@@ -1,6 +1,6 @@
 Package {
     name: "workdeck"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "workdeck.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
@@ -9,14 +9,14 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            // Tray icon
+            // Tray icon & alert sound
             "Shell_NotifyIconW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW",
-            "SetWindowLongPtrW", "CreateIcon", "DestroyIcon", "workdeck_tray_proc",
+            "SetWindowLongPtrW", "CreateIcon", "DestroyIcon", "PlaySoundW", "MessageBeep", "workdeck_tray_proc",
             // Open folder, terminal, handoff file, or URL
             "ShellExecuteW",
             // Start with Windows
             "RegSetKeyValueW", "RegGetValueW", "RegDeleteKeyValueW", "GetModuleFileNameW"
         ]
-        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"], libs: ["user32", "shell32", "advapi32"] }
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"], libs: ["user32", "shell32", "advapi32", "winmm"] }
     }
 }

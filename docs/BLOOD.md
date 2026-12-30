@@ -87,5 +87,10 @@ Add facts here only after running them, with the Blood version.
   and `hidden`.
 - `ShellExecuteW` links cleanly via `libs: ["shell32"]` in `package.blood` for opening folders, files,
   URLs, or terminals from a `/SUBSYSTEM:WINDOWS` app.
-- Not tried yet: the rest of `ui.desktop`, `std.sys.Net` localhost port probing, or long-running
-  managed background child processes (`std.sys.spawn_io` + process tree cleanup).
+- `std.sys.Net.connect(SocketAddr.V4 { ip: Ipv4Addr { addr: 0x7f00_0001 }, port }, .Some(Timespec { sec: 0, nsec: 50_000_000 }))`
+  probes localhost TCP ports natively on Windows 11 in milliseconds (tested against an ephemeral
+  `std.sys.Net.listen` socket). `std.os.Fd` is linear—consume it with `defer std.sys.Net.close_quiet(move fd)`.
+- `std.sys.spawn_io(cmd, SpawnOptions.piped())` works on Windows 11: starts a child in a Windows Job
+  Object (so `abort()` terminates the full process tree), supports non-blocking `read_stdout_within`
+  and `try_wait()`, and exposes `pid()`.
+- Not tried yet: the rest of `ui.desktop`.

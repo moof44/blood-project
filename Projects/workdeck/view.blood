@@ -1,4 +1,4 @@
-/// Desktop UI layout for WorkDeck v1 (`ui.app.Runner`).
+/// Desktop UI layout for WorkDeck v1 + v2 (`ui.app.Runner`).
 namespace workdeck
 
 priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
@@ -19,8 +19,8 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
         sh.on_close(.CloseWindow)
         sh.on_change { i => Msg.Changed { w: i.w, h: i.h } }
     }
-    // Fast tick while scanning (1 project per tick); calm 1s tick when idle.
-    sh.every("tick", std.time.millis(if s.scanning { 25 } else { 1000 }), .Tick)
+    let fast = s.scanning || s.probing_ports
+    sh.every("tick", std.time.millis(if fast { 25 } else { 500 }), .Tick)
 }
 
 pub fn draw(_win: Win, s: State, mut v: ui.View<Msg>) {
@@ -33,7 +33,11 @@ pub fn draw(_win: Win, s: State, mut v: ui.View<Msg>) {
         v.row("body", ui.Box { h: .Fill }) { mut v =>
             draw_sidebar(s, mut v)
             draw_center(s, mut v)
-            draw_inspector(s, mut v)
+            if s.tab is .Services {
+                draw_service_inspector(s, mut v)
+            } else {
+                draw_inspector(s, mut v)
+            }
         }
     }
     v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
@@ -44,6 +48,8 @@ pub fn draw(_win: Win, s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .SelectTab(.Risks))
     v.key(.Char { ch: '4' }, ui.Mods { cmd: true }, .SelectTab(.AiActivity))
     v.key(.Char { ch: '5' }, ui.Mods { cmd: true }, .SelectTab(.Archive))
+    v.key(.Char { ch: '6' }, ui.Mods { cmd: true }, .SelectTab(.Services))
+    v.key(.Char { ch: '7' }, ui.Mods { cmd: true }, .SelectTab(.PortsBackups))
 }
 
 priv fn pill(key: str, text: str, bg_hex: u32, ink_hex: u32, mut v: ui.View<Msg>) {
@@ -74,8 +80,9 @@ priv fn draw_header(s: State, mut v: ui.View<Msg>) {
             pill("p_risk", "All Safe", 0xE6F4EA, 0x137333, mut v)
         }
         pill("p_wait", "${s.snap.summary.waiting_count} Waiting", 0xFEF3C7, 0x92400E, mut v)
-        if s.snap.summary.claim_count > 0 || s.snap.summary.open_thread_count > 0 {
-            pill("p_ai", "${s.snap.summary.claim_count} Claims · ${s.snap.summary.open_thread_count} Threads", 0xEDE9FE, 0x5B21B6, mut v)
+        let running = s.running_service_count()
+        if running > 0 {
+            pill("p_svc", "$running Running", 0xE6F4EA, 0x137333, mut v)
         }
         v.space()
         let fs = v.style(ui.Style {
@@ -109,7 +116,7 @@ priv fn nav_btn(key: str, label: str, active: bool, msg: Msg, mut v: ui.View<Msg
         radius: 6.0, font: ui.Font.sized(13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
         pad: ui.Insets.xy(10.0, 6.0)
     })
-    v.button_box(key, label, .Fill, .Fixed(30.0), st, msg.clone())
+    v.button_box(key, label, .Fill, .Fixed(28.0), st, msg.clone())
 }
 
 priv fn check_row(key: str, label: str, on: bool, msg: Msg, mut v: ui.View<Msg>) {
@@ -137,7 +144,7 @@ priv fn draw_sidebar(s: State, mut v: ui.View<Msg>) {
     })
     let hdr = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x5A6675)) })
     let muted = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
-    v.col("sidebar", ui.Box { w: .Fixed(200.0), h: .Fill, gap: 4.0, style: sb }) { mut v =>
+    v.col("sidebar", ui.Box { w: .Fixed(204.0), h: .Fill, gap: 3.0, style: sb }) { mut v =>
         v.text("vh", "VIEWS", hdr)
         nav_btn("tab_ov", "Overview (${s.snap.summary.active})", s.tab is .Overview, .SelectTab(.Overview), mut v)
         nav_btn("tab_wt", "Waiting on Me (${s.snap.summary.waiting_count})", s.tab is .Waiting, .SelectTab(.Waiting), mut v)
@@ -148,7 +155,12 @@ priv fn draw_sidebar(s: State, mut v: ui.View<Msg>) {
         let arcnt = s.snap.summary.archived + s.snap.summary.empty
         nav_btn("tab_ar", "Archive / Empty ($arcnt)", s.tab is .Archive, .SelectTab(.Archive), mut v)
 
-        v.spacer("sp1", .Fixed(1.0), .Fixed(10.0))
+        v.spacer("sp0", .Fixed(1.0), .Fixed(6.0))
+        v.text("ch", "CONTROL (v2)", hdr)
+        nav_btn("tab_sv", "Services (${s.runtimes.len()})", s.tab is .Services, .SelectTab(.Services), mut v)
+        nav_btn("tab_pb", "Ports & Backups", s.tab is .PortsBackups, .SelectTab(.PortsBackups), mut v)
+
+        v.spacer("sp1", .Fixed(1.0), .Fixed(6.0))
         v.text("eh", "ECOSYSTEMS", hdr)
         nav_btn("eco_all", "All Ecosystems", s.eco_filter is .None, .FilterEco(.None), mut v)
         nav_btn("eco_tr", "Trading", s.eco_filter == .Some(.Trading), .FilterEco(.Some(.Trading)), mut v)
@@ -160,10 +172,9 @@ priv fn draw_sidebar(s: State, mut v: ui.View<Msg>) {
         let st_lbl = if s.startup is .Blocked { "Start w/ Win (blocked)" } else { "Start with Windows" }
         check_row("chk_start", st_lbl, s.startup is .On, .ToggleStartup, mut v)
         check_row("chk_tray", "Minimize to tray", s.cfg.minimize_to_tray, .ToggleTray, mut v)
-        v.spacer("sp2", .Fixed(1.0), .Fixed(4.0))
         v.text("scanned", "Last scan: ${format_hhmm(s.snap.scanned_at_s + (s.local_s - s.now_s))}", muted)
         if !s.status.is_empty() {
-            v.text_box("status", s.status, .Fill, .Fixed(32.0), muted)
+            v.text_box("status", s.status, .Fill, .Fixed(30.0), muted)
         }
         let qbtn = v.style(ui.Style {
             bg: .Some(rgb(0xDCE2E9)), hover_bg: .Some(rgb(0xCED6DF)), color: .Some(rgb(0x1B2430))
@@ -181,6 +192,16 @@ priv fn risk_colors(r: RiskLevel) -> (u32, u32) {
     }
 }
 
+priv fn svc_colors(st: ServiceState) -> (u32, u32) {
+    match st {
+        .Running => (0xE6F4EA, 0x137333)
+        .Starting => (0xFEF3C7, 0x92400E)
+        .Completed => (0xE8F1FB, 0x0F6CBD)
+        .Faulted => (0xFDE8E8, 0xB42318)
+        .Stopped | .Stopping => (0xEEF2F6, 0x5A6675)
+    }
+}
+
 priv fn draw_center(s: State, mut v: ui.View<Msg>) {
     let cs = v.style(ui.Style { pad: ui.Insets.all(14.0) })
     v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: cs }) { mut v =>
@@ -190,6 +211,197 @@ priv fn draw_center(s: State, mut v: ui.View<Msg>) {
             .Waiting => draw_waiting_tab(s, mut v)
             .Risks => draw_risks_tab(s, mut v)
             .AiActivity => draw_ai_tab(s, mut v)
+            .Services => draw_services_tab(s, mut v)
+            .PortsBackups => draw_ports_backups_tab(s, mut v)
+        }
+    }
+}
+
+priv fn draw_services_tab(s: State, mut v: ui.View<Msg>) {
+    let hdr = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+    let sub = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    let pri = v.style(ui.Style {
+        bg: .Some(rgb(0x0F6CBD)), hover_bg: .Some(rgb(0x115EA3)), color: .Some(rgb(0xFFFFFF))
+        radius: 4.0, font: ui.Font.sized(11.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let sec = v.style(ui.Style {
+        bg: .Some(rgb(0xE8EEF5)), hover_bg: .Some(rgb(0xD8E2EE)), color: .Some(rgb(0x1B2430))
+        radius: 4.0, font: ui.Font.sized(11.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let dng = v.style(ui.Style {
+        bg: .Some(rgb(0xFDE8E8)), hover_bg: .Some(rgb(0xF9D2D2)), color: .Some(rgb(0xB42318))
+        radius: 4.0, font: ui.Font.sized(11.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(8.0, 3.0)
+    })
+    v.row("svhead", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("t", "Services & Launchers", hdr)
+        v.space()
+        v.button_box("probe", if s.probing_ports { "Probing..." } else { "Probe Ports" }, .Fixed(92.0), .Fixed(24.0), sec, .RefreshPorts)
+    }
+    v.scroll("svlist", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        if s.runtimes.is_empty() {
+            v.text("none", "No services configured in services.json.", sub)
+        }
+        for i in 0..s.runtimes.len() {
+            let rt: view ServiceRuntime = s.runtimes[i]
+            let sel = std.text.ascii_lower_str(s.selected_svc) == std.text.ascii_lower_str(rt.id)
+            let cs = v.style(ui.Style {
+                bg: .Some(rgb(if sel { 0xEFF6FC } else { 0xFFFFFF }))
+                radius: 8.0, pad: ui.Insets.all(12.0), border_w: if sel { 1.5 } else { 1.0 }
+                border: .Some(rgb(if sel { 0x0F6CBD } else { 0xD8DEE6 }))
+            })
+            let nm_s = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+            v.col_ix(i, ui.Box { gap: 6.0, style: cs }) { mut v =>
+                v.on_click(.SelectService(rt.id.clone()))
+                v.row("top", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("nm", rt.name, nm_s)
+                    pill("md", rt.mode, 0xEEF2F6, 0x334155, mut v)
+                    v.space()
+                    let (sbg, sink) = svc_colors(rt.state)
+                    pill("st", rt.state.label(), sbg, sink, mut v)
+                }
+                let meta = "Project: ${rt.project}"
+                if rt.ports_total > 0 { meta.push(" · Ports: ${rt.ports_up}/${rt.ports_total} up") }
+                if rt.pid > 0 { meta.push(" · PID ${rt.pid}") }
+                if !rt.last_error.is_empty() { meta.push(" · ${rt.last_error}") }
+                v.text_box("meta", meta, .Fill, .Fixed(18.0), sub)
+                v.row("acts", ui.Box { h: .Fixed(24.0), gap: 6.0 }) { mut v =>
+                    v.button_box("start", "Start", .Fixed(56.0), .Fixed(24.0), pri, .StartService(rt.id.clone()))
+                    if rt.mode != "detached" {
+                        v.button_box("stop", "Stop", .Fixed(52.0), .Fixed(24.0), dng, .StopService(rt.id.clone()))
+                        v.button_box("rst", "Restart", .Fixed(64.0), .Fixed(24.0), sec, .RestartService(rt.id.clone()))
+                    }
+                    if !rt.open_url.is_empty() {
+                        v.button_box("url", "Open URL", .Fixed(74.0), .Fixed(24.0), sec, .OpenUrl(rt.open_url.clone()))
+                    }
+                    if rt.mode == "managed" {
+                        v.button_box("log", "Log", .Fixed(46.0), .Fixed(24.0), sec, .RefreshLog(rt.id.clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_service_inspector(s: State, mut v: ui.View<Msg>) {
+    let ps = v.style(ui.Style {
+        bg: .Some(rgb(0xFFFFFF)), pad: ui.Insets.all(14.0)
+        border_w: 1.0, border: .Some(rgb(0xD8DEE6))
+    })
+    let title_s = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+    let sec_s = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x5A6675)) })
+    let sub_s = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    let log_s = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x1B2430)) })
+    let btn_s = v.style(ui.Style {
+        bg: .Some(rgb(0xE8EEF5)), hover_bg: .Some(rgb(0xD8E2EE)), color: .Some(rgb(0x1B2430))
+        radius: 5.0, font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 4.0)
+    })
+
+    v.col("svc_inspector", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 8.0, style: ps }) { mut v =>
+        let .Some(ix) = s.find_runtime(s.selected_svc) else {
+            v.text("empty", "Select a service to view its status and logs.", sub_s)
+            return
+        }
+        let rt: view ServiceRuntime = s.runtimes[ix]
+        v.row("top", ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("nm", rt.name, title_s)
+            v.space()
+            let (sbg, sink) = svc_colors(rt.state)
+            pill("st", rt.state.label(), sbg, sink, mut v)
+        }
+        v.text("meta", "ID: ${rt.id} · Mode: ${rt.mode}", sub_s)
+        v.row("btns", ui.Box { h: .Fixed(26.0), gap: 6.0 }) { mut v =>
+            v.button_box("rlog", "Refresh Log", .Fixed(92.0), .Fixed(26.0), btn_s, .RefreshLog(rt.id.clone()))
+            if !rt.log_path.is_empty() {
+                v.button_box("olog", "Open Log File", .Fixed(104.0), .Fixed(26.0), btn_s, .OpenFile(rt.log_path.clone()))
+            }
+        }
+        v.text("lh", "RECENT LOG OUTPUT", sec_s)
+        v.scroll("log_scroll", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            if s.svc_log.is_empty() {
+                v.text("nolog", "(No log output yet.)", sub_s)
+            }
+            for li in 0..s.svc_log.len() {
+                v.text_box("ln_$li", s.svc_log[li], .Fill, .Fixed(16.0), log_s)
+            }
+        }
+    }
+}
+
+priv fn draw_ports_backups_tab(s: State, mut v: ui.View<Msg>) {
+    let hdr = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1B2430)) })
+    let sub = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x5A6675)) })
+    let body = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0x1B2430)) })
+    let sec_btn = v.style(ui.Style {
+        bg: .Some(rgb(0xE8EEF5)), hover_bg: .Some(rgb(0xD8E2EE)), color: .Some(rgb(0x1B2430))
+        radius: 4.0, font: ui.Font.sized(11.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let pri_btn = v.style(ui.Style {
+        bg: .Some(rgb(0x0F6CBD)), hover_bg: .Some(rgb(0x115EA3)), color: .Some(rgb(0xFFFFFF))
+        radius: 4.0, font: ui.Font.sized(11.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(8.0, 3.0)
+    })
+
+    v.scroll("pb_scroll", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("phead", ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("t", "Live Port Map (${s.port_map.ports.len()})", hdr)
+            v.space()
+            v.button_box("probe", if s.probing_ports { "Probing..." } else { "Probe Now" }, .Fixed(86.0), .Fixed(24.0), sec_btn, .RefreshPorts)
+        }
+        if s.port_map.ports.is_empty() {
+            v.text("nopts", "No configured emulator or service ports found.", sub)
+        }
+        for i in 0..s.port_map.ports.len() {
+            let lp: view LivePort = s.port_map.ports[i]
+            let cs = v.style(ui.Style {
+                bg: .Some(rgb(0xFFFFFF)), radius: 6.0, pad: ui.Insets.xy(10.0, 7.0)
+                border_w: 1.0, border: .Some(rgb(if lp.conflict { 0xF5B5B5 } else { 0xD8DEE6 }))
+            })
+            v.row_ix(i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0, style: cs }) { mut v =>
+                pill("pn", ":${lp.port}", 0xEEF2F6, 0x1B2430, mut v)
+                v.text("pr", "${lp.project} (${lp.service})", body)
+                v.space()
+                if lp.conflict { pill("cf", "CONFLICT", 0xFDE8E8, 0xB42318, mut v) }
+                if lp.listening {
+                    pill("ls", "LISTENING", 0xE6F4EA, 0x137333, mut v)
+                } else {
+                    pill("ls", "FREE", 0xEEF2F6, 0x5A6675, mut v)
+                }
+            }
+        }
+
+        v.spacer("spb", .Fixed(1.0), .Fixed(8.0))
+        v.row("bhead", ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("t", "Local Backups (${s.backups_cfg.targets.len()})", hdr)
+            v.space()
+            v.button_box("ball", "Backup All Now", .Fixed(110.0), .Fixed(24.0), pri_btn, .RunBackup(""))
+        }
+        if s.backups_cfg.targets.is_empty() {
+            v.text("nobkp", "No backup targets configured in backups.json.", sub)
+        }
+        for bi in 0..s.backups_cfg.targets.len() {
+            let t: view BackupTarget = s.backups_cfg.targets[bi]
+            let cs = v.style(ui.Style {
+                bg: .Some(rgb(0xFFFFFF)), radius: 6.0, pad: ui.Insets.all(10.0)
+                border_w: 1.0, border: .Some(rgb(0xD8DEE6))
+            })
+            let last_info = "Not run yet this session"
+            for r in s.backup_results {
+                if r.id == t.id {
+                    last_info = if r.ok {
+                        "OK · ${r.files_copied} files · ${r.kept_count} kept · ${format_ago(s.now_s, r.ran_at_s)}"
+                    } else {
+                        "FAILED: ${r.error}"
+                    }
+                }
+            }
+            v.col_ix(1000 + bi, ui.Box { gap: 4.0, style: cs }) { mut v =>
+                v.row("top", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("nm", t.name, body)
+                    v.space()
+                    v.button_box("brun", "Backup Now", .Fixed(92.0), .Fixed(24.0), sec_btn, .RunBackup(t.id.clone()))
+                }
+                v.text_box("src", t.source_dir, .Fill, .Fixed(16.0), sub)
+                v.text_box("res", last_info, .Fill, .Fixed(16.0), sub)
+            }
         }
     }
 }
@@ -467,7 +679,7 @@ priv fn draw_inspector(s: State, mut v: ui.View<Msg>) {
                 }
             }
             if !p.ports.is_empty() || !p.scripts.is_empty() {
-                v.text("s_v2", "PORTS & LAUNCHERS (v2 preview)", sec_s)
+                v.text("s_v2", "CONFIGURED PORTS & LAUNCHERS", sec_s)
                 if !p.ports.is_empty() {
                     let ptxt = ""
                     for pt in p.ports {

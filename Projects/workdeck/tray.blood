@@ -1,4 +1,4 @@
-/// Windows system tray icon for WorkDeck. Calls Win32 directly without C glue.
+/// Windows system tray icon, balloon notifications, and alert sound for WorkDeck.
 namespace workdeck
 
 extern service Win32 {
@@ -9,6 +9,8 @@ extern service Win32 {
     fn set_long(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
     fn create_icon(module: u64, w: i32, h: i32, planes: u8, bits: u8, @ptr mask: Option<[u8]>, @ptr pixels: Option<[u8]>) -> u64 = "CreateIcon"
     fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn play_sound(@ptr name: Option<[u16]>, module: u64, flags: u32) -> i32 = "PlaySoundW"
+    fn beep(kind: u32) -> i32 = "MessageBeep"
 }
 
 extern service TrayCallback {
@@ -20,18 +22,19 @@ priv const WINDOW_PROC: i32 = -4
 priv const USER_DATA: i32 = -21
 priv const LEFT_UP: u64 = 0x202
 priv const RIGHT_UP: u64 = 0x205
+priv const BALLOON_CLICK: u64 = 0x405
 
 @c_fn("workdeck_tray_proc")
 pub fn tray_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 needs { Win32 } {
     if msg == WM_TRAY {
-        if l == LEFT_UP || l == RIGHT_UP { let _ = Win32.set_long(hwnd, USER_DATA, l) }
+        if l == LEFT_UP || l == RIGHT_UP || l == BALLOON_CLICK { let _ = Win32.set_long(hwnd, USER_DATA, l) }
         return 0
     }
     Win32.default_proc(hwnd, msg, w, l)
 }
 
 @derive(Copy, Eq, Show)
-pub enum TrayClick { None, Icon }
+pub enum TrayClick { None, Icon, Notification }
 
 pub struct Tray {
     priv hwnd: u64 = 0
@@ -107,10 +110,30 @@ pub fn Tray.hide(mut t: Tray) needs { Win32 } {
     t.shown = false
 }
 
+pub fn Tray.notify(t: Tray, title: str, body: str) -> bool needs { Win32 } {
+    if !t.shown { return false }
+    let d = t.data(0x17)
+    d.put_text(304, 256, if body.is_empty() { " " } else { body })
+    d.put_text(820, 64, title)
+    d.put(948, 0x24)
+    d.put(968, t.icon)
+    Win32.notify_icon(1, .Some(d.words[..])) != 0
+}
+
 pub fn Tray.clicked(t: Tray) -> TrayClick needs { Win32 } {
     if t.hwnd == 0 { return .None }
     let l = Win32.set_long(t.hwnd, USER_DATA, 0)
-    if l == 0 { .None } else { .Icon }
+    if l == 0 { .None } else if l == BALLOON_CLICK { .Notification } else { .Icon }
+}
+
+/// Plays a Windows alert sound on service fault or backup error (muted when `WORKDECK_MUTE` is set).
+pub fn play_alert_sound() needs { Win32, std.sys.Env } {
+    if std.sys.Env.var("WORKDECK_MUTE") is .Some(v) && !v.is_empty() { return }
+    let media = std.path.join(std.sys.Env.var("SystemRoot") ?? "C:\\Windows", "Media")
+    let flags: u32 = 0x0002_0003
+    let wav = std.sys.utf8_to_utf16_nul(std.path.join(media, "Windows Notify System Generic.wav"))
+    if Win32.play_sound(.Some(wav[..]), 0, flags) != 0 { return }
+    let _ = Win32.beep(0x30)
 }
 
 pub fn Tray.close(mut t: Tray) needs { Win32 } {

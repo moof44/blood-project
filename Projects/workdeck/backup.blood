@@ -1,0 +1,235 @@
+/// Safe rotating local backups for non-Git / local-only project data.
+/// Never copies secrets or build/dependency bloat; never mutates source directories.
+namespace workdeck
+
+pub const BACKUPS_FILE: str = "backups.json"
+
+pub enum LoadedBackups {
+    Fresh(BackupsConfig)
+    Good(BackupsConfig)
+    Corrupt { cfg: BackupsConfig, kept: str }
+}
+
+pub fn default_backups_for_root(data_dir: str, root_dir: str) -> BackupsConfig needs { std.sys.Fs } {
+    let dest = std.path.join(data_dir, "backups")
+    let targets: Vec<BackupTarget> = []
+
+    let apex_emu = std.path.join(root_dir, "apex-compass\\data\\local\\emulator")
+    if (std.sys.Fs.exists(apex_emu) ?? false) {
+        targets.push(BackupTarget {
+            id: "apex-emulator"
+            name: "Apex Compass Local DB"
+            source_dir: apex_emu
+            every_s: 3600
+            keep: 8
+            enabled: true
+        })
+    }
+
+    let fb_content = std.path.join(root_dir, "Facebook Management\\content")
+    if (std.sys.Fs.exists(fb_content) ?? false) {
+        targets.push(BackupTarget {
+            id: "fb-content"
+            name: "Facebook Content Drafts"
+            source_dir: fb_content
+            every_s: 86400
+            keep: 8
+            enabled: true
+        })
+    }
+
+    BackupsConfig { version: 1, dest_dir: dest, targets: move targets }
+}
+
+pub fn load_backups(dir: str, root_dir: str, now_s: i64) -> LoadedBackups needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, BACKUPS_FILE)
+    if !(std.sys.Fs.exists(path)?) {
+        return .Fresh(default_backups_for_root(dir, root_dir))
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => {
+            let kept = "backups.corrupt-${now_s}.json"
+            std.sys.Fs.rename(path, std.path.join(dir, kept))?
+            return .Corrupt { cfg: default_backups_for_root(dir, root_dir), kept }
+        }
+        e => fail e
+    }
+    let cfg = std.json.decode<BackupsConfig>(raw) catch {
+        std.json.Bad { .. } => {
+            let kept = "backups.corrupt-${now_s}.json"
+            std.sys.Fs.rename(path, std.path.join(dir, kept))?
+            return .Corrupt { cfg: default_backups_for_root(dir, root_dir), kept }
+        }
+    }
+    if cfg.dest_dir.is_empty() { cfg.dest_dir = std.path.join(dir, "backups") }
+    .Good(cfg)
+}
+
+pub fn save_backups(dir: str, cfg: BackupsConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_durable(std.path.join(dir, BACKUPS_FILE), std.json.encode_pretty(cfg), .Stable)?
+}
+
+/// Hardcoded, non-overridable exclusion list for secrets and dependency/build bloat.
+pub fn is_backup_excluded(name: str, is_dir: bool) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if is_dir {
+        return low == ".git" || low == "node_modules" || low == ".venv" || low == "venv"
+            || low == "dist" || low == "build" || low == ".next" || low == "__pycache__"
+            || low == "secrets" || low == "target" || low == ".angular"
+    }
+    if low == ".env" || low.starts_with(".env.") { return true }
+    if low.ends_with(".key") || low.ends_with(".pem") || low.ends_with(".p12") { return true }
+    if low.contains("service-account") && low.ends_with(".json") { return true }
+    false
+}
+
+/// Matches `<id>-YYYYMMDD-HHMMSS` exactly so pruning never touches unrelated folders.
+pub fn is_backup_folder(id: str, name: str) -> bool {
+    let prefix = "${id}-"
+    if !name.starts_with(prefix) { return false }
+    if name.len() != prefix.len() + 15 { return false }
+    for i in 0..15u64 {
+        let b = name.byte(prefix.len() + i)
+        if i == 8 { if b != '-' { return false } }
+        else if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn backup_stamp(local_s: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: local_s * 1_000_000_000 })
+    let day = std.time.format_date(t.date).replace("-", "")
+    let tm = std.time.format_time(t.time).replace(":", "")
+    "$day-${tm[0..6]}"
+}
+
+/// Recursively copies `src` into `dst`, skipping excluded files/dirs and symlinks.
+priv fn copy_tree_safe(src: str, dst: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    let copied: u64 = 0
+    for e in entries {
+        let is_dir = e.kind is .Dir
+        if is_backup_excluded(e.name, is_dir) { continue }
+        let s_path = std.path.join(src, e.name)
+        let d_path = std.path.join(dst, e.name)
+        if is_dir {
+            copied += copy_tree_safe(s_path, d_path)?
+        } else if e.kind is .File {
+            let bytes = std.sys.Fs.read(s_path)?
+            std.sys.Fs.write(d_path, bytes)?
+            copied += 1
+        }
+    }
+    copied
+}
+
+/// Lists existing backup folders for `id`, newest first (by name descending).
+pub fn list_backups_for(dest_dir: str, id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dest_dir) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.kind is .Dir && is_backup_folder(id, e.name) {
+            out.push(e.name.clone())
+        }
+    }
+    out.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    out
+}
+
+/// Runs one atomic backup of `target` into `dest_dir` and prunes old copies beyond `target.keep`.
+pub fn run_backup(target: BackupTarget, dest_dir: str, now_s: i64, local_s: i64) -> BackupResult needs { std.sys.Fs } {
+    let res = BackupResult { id: target.id.clone(), name: target.name.clone(), ran_at_s: now_s }
+    if !(std.sys.Fs.exists(target.source_dir) ?? false) {
+        res.ok = false
+        res.error = "Source directory does not exist: ${target.source_dir}"
+        return res
+    }
+    let mk = try { std.sys.Fs.make_dir_all(dest_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk {
+        res.ok = false
+        res.error = "Cannot create backup directory: $dest_dir"
+        return res
+    }
+
+    let tmp_name = "${target.id}-tmp-${now_s}"
+    let tmp_path = std.path.join(dest_dir, tmp_name)
+    let _ = try std.sys.Fs.remove_tree(tmp_path)
+
+    let copied = copy_tree_safe(target.source_dir, tmp_path) catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Fs.remove_tree(tmp_path)
+            res.ok = false
+            res.error = "Failed copying files from ${target.source_dir}"
+            return res
+        }
+    }
+    if copied == 0 {
+        let _ = try std.sys.Fs.remove_tree(tmp_path)
+        res.ok = false
+        res.error = "Source directory had 0 eligible files to back up"
+        return res
+    }
+
+    let final_name = "${target.id}-${backup_stamp(local_s)}"
+    let final_path = std.path.join(dest_dir, final_name)
+    if (std.sys.Fs.exists(final_path) ?? false) {
+        let _ = try std.sys.Fs.remove_tree(final_path)
+    }
+    let renamed = try { std.sys.Fs.rename(tmp_path, final_path)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        let _ = try std.sys.Fs.remove_tree(tmp_path)
+        res.ok = false
+        res.error = "Could not finalize backup folder $final_name"
+        return res
+    }
+
+    // Prune older timestamped backups beyond `keep`.
+    let keep = if target.keep == 0 { 8 } else { target.keep }
+    let existing = list_backups_for(dest_dir, target.id)
+    for i in keep..existing.len() {
+        let _ = try std.sys.Fs.remove_tree(std.path.join(dest_dir, existing[i]))
+    }
+    let kept_now = list_backups_for(dest_dir, target.id).len()
+
+    res.ok = true
+    res.files_copied = copied
+    res.backup_path = final_path
+    res.kept_count = kept_now
+    res
+}
+
+test "backup excludes secrets and bloat, and prunes beyond keep" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("workdeck_bkp_")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path().clone()
+        let src = std.path.join(base, "src")
+        let dst = std.path.join(base, "dst")
+
+        std.sys.Fs.make_dir_all(std.path.join(src, "secrets"))?
+        std.sys.Fs.make_dir_all(std.path.join(src, "node_modules\\pkg"))?
+        std.sys.Fs.make_dir_all(std.path.join(src, "notes"))?
+        std.sys.write_text(std.path.join(src, "notes\\good.md"), "hello")?
+        std.sys.write_text(std.path.join(src, ".env"), "SECRET=123")?
+        std.sys.write_text(std.path.join(src, "secrets\\api.key"), "bad")?
+        std.sys.write_text(std.path.join(src, "node_modules\\pkg\\index.js"), "bloat")?
+
+        let t = BackupTarget { id: "demo", name: "Demo", source_dir: src, every_s: 3600, keep: 2, enabled: true }
+        let r1 = run_backup(t.clone(), dst, 1700000000, 1700000000)
+        assert r1.ok && r1.files_copied == 1
+        assert std.sys.Fs.exists(std.path.join(r1.backup_path, "notes\\good.md"))?
+        assert !(std.sys.Fs.exists(std.path.join(r1.backup_path, ".env"))?)
+        assert !(std.sys.Fs.exists(std.path.join(r1.backup_path, "secrets"))?)
+        assert !(std.sys.Fs.exists(std.path.join(r1.backup_path, "node_modules"))?)
+
+        // Run 2 more backups at later seconds -> keep=2 prunes the oldest.
+        let r2 = run_backup(t.clone(), dst, 1700000010, 1700000010)
+        let r3 = run_backup(t.clone(), dst, 1700000020, 1700000020)
+        assert r2.ok && r3.ok
+        assert r3.kept_count == 2
+        assert list_backups_for(dst, "demo").len() == 2
+    }
+}

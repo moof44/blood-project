@@ -1,4 +1,4 @@
-/// Pure application state and message reducer for WorkDeck v1.
+/// Pure application state and message reducer for WorkDeck v1 + v2.
 namespace workdeck
 
 @derive(Copy, Eq, Hash, Show)
@@ -6,13 +6,20 @@ pub enum Win { Main }
 
 pub enum Job {
     Rescan
+    RefreshPorts
     FocusSearch
     RaiseMain
     OpenFolder(str)
     OpenTerminal(str)
     OpenFile(str)
+    OpenUrl(str)
     CopyPrompt { project: str, text: str }
     Startup(bool)
+    StartService(str)
+    StopService(str)
+    RestartService(str)
+    LoadLog(str)
+    RunBackup(str)
 }
 
 pub enum Msg {
@@ -23,11 +30,19 @@ pub enum Msg {
     ClearQuery
     FocusSearch
     SelectProject(str)
+    SelectService(str)
     Rescan
+    RefreshPorts
     OpenFolder(str)
     OpenTerminal(str)
     OpenFile(str)
+    OpenUrl(str)
     CopyPrompt(str)
+    StartService(str)
+    StopService(str)
+    RestartService(str)
+    RefreshLog(str)
+    RunBackup(str)
     ToggleSnooze { key: str, mtime_s: i64, snooze: bool }
     ToggleShowSnoozed
     ToggleArchive(str)
@@ -42,6 +57,13 @@ pub enum Msg {
 pub struct State {
     pub cfg: Config = Config {}
     pub snap: Snapshot = Snapshot {}
+    pub svcs_cfg: ServicesConfig = ServicesConfig {}
+    pub runtimes: Vec<ServiceRuntime> = []
+    pub selected_svc: str = ""
+    pub svc_log: Vec<str> = []
+    pub port_map: PortMapSnapshot = PortMapSnapshot {}
+    pub backups_cfg: BackupsConfig = BackupsConfig {}
+    pub backup_results: Vec<BackupResult> = []
     pub tab: ViewTab = .Overview
     pub eco_filter: Option<Ecosystem> = .None
     pub query: str = ""
@@ -54,6 +76,7 @@ pub struct State {
     pub scan_done: u64 = 0
     pub scan_total: u64 = 0
     pub scan_label: str = ""
+    pub probing_ports: bool = false
     pub status: str = ""
     pub cfg_dirty: bool = false
     pub now_s: i64 = 0
@@ -78,6 +101,22 @@ pub fn State.find_project(s: State, name: str) -> Option<u64> {
         if std.text.ascii_lower_str(s.snap.projects[i].name) == want { return .Some(i) }
     }
     .None
+}
+
+pub fn State.find_runtime(s: State, id: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(id)
+    for i in 0..s.runtimes.len() {
+        if std.text.ascii_lower_str(s.runtimes[i].id) == want { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.running_service_count(s: State) -> u64 {
+    let n: u64 = 0
+    for r in s.runtimes {
+        if r.state is .Running | .Starting { n += 1 }
+    }
+    n
 }
 
 pub fn matches_query(p: Project, q: str) -> bool {
@@ -133,15 +172,27 @@ pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
 pub fn apply_msg(mut s: State, move msg: Msg) {
     match msg {
         .Tick => {}
-        .SelectTab(t) => { s.tab = t }
+        .SelectTab(t) => {
+            s.tab = t
+            if t is .Services | .PortsBackups {
+                s.jobs.push(.RefreshPorts)
+            }
+            if t is .Services && !s.selected_svc.is_empty() {
+                s.jobs.push(.LoadLog(s.selected_svc.clone()))
+            }
+        }
         .FilterEco(e) => {
             s.eco_filter = e
-            if s.tab is .Archive { s.tab = .Overview }
+            if !(s.tab is .Overview) { s.tab = .Overview }
         }
         .Query(q) => { s.query = q }
         .ClearQuery => { s.query = "" }
         .FocusSearch => { s.jobs.push(.FocusSearch) }
         .SelectProject(name) => { s.selected = name }
+        .SelectService(id) => {
+            s.selected_svc = id.clone()
+            s.jobs.push(.LoadLog(id))
+        }
         .Rescan => {
             if !s.scanning {
                 s.scanning = true
@@ -149,13 +200,40 @@ pub fn apply_msg(mut s: State, move msg: Msg) {
                 s.jobs.push(.Rescan)
             }
         }
+        .RefreshPorts => {
+            if !s.probing_ports {
+                s.probing_ports = true
+                s.jobs.push(.RefreshPorts)
+            }
+        }
         .OpenFolder(path) => { s.jobs.push(.OpenFolder(path)) }
         .OpenTerminal(path) => { s.jobs.push(.OpenTerminal(path)) }
         .OpenFile(path) => { s.jobs.push(.OpenFile(path)) }
+        .OpenUrl(url) => { s.jobs.push(.OpenUrl(url)) }
         .CopyPrompt(name) => {
             if s.find_project(name) is .Some(i) {
                 s.jobs.push(.CopyPrompt { project: s.snap.projects[i].name.clone(), text: s.snap.projects[i].ai_prompt.clone() })
             }
+        }
+        .StartService(id) => {
+            s.selected_svc = id.clone()
+            s.jobs.push(.StartService(id))
+        }
+        .StopService(id) => {
+            s.selected_svc = id.clone()
+            s.jobs.push(.StopService(id))
+        }
+        .RestartService(id) => {
+            s.selected_svc = id.clone()
+            s.jobs.push(.RestartService(id))
+        }
+        .RefreshLog(id) => {
+            s.selected_svc = id.clone()
+            s.jobs.push(.LoadLog(id))
+        }
+        .RunBackup(id) => {
+            s.status = if id.is_empty() { "Running all backups..." } else { "Running backup $id..." }
+            s.jobs.push(.RunBackup(id))
         }
         .ToggleSnooze { key, mtime_s, snooze } => {
             set_snoozed(mut s.cfg, key, mtime_s, snooze)
@@ -215,7 +293,6 @@ pub fn apply_msg(mut s: State, move msg: Msg) {
     }
 }
 
-/// Formats a compact relative age such as `just now`, `5m ago`, `3h ago`, `4d ago`.
 pub fn format_ago(now_s: i64, then_s: i64) -> str {
     if then_s <= 0 { return "unknown" }
     if now_s <= then_s { return "just now" }
@@ -226,7 +303,6 @@ pub fn format_ago(now_s: i64, then_s: i64) -> str {
     "${d / 86400}d ago"
 }
 
-/// Formats a local Unix timestamp as `HH:MM`.
 pub fn format_hhmm(local_s: i64) -> str {
     if local_s <= 0 { return "--:--" }
     let t = std.time.utc(std.time.Timestamp { ns: local_s * 1_000_000_000 })
@@ -251,7 +327,6 @@ test "app filtering, sorting by risk, and snooze toggle" {
     let s = State.start(Config {}, move snap, 1000)
     let active = s.filtered_projects(false)
     assert active.len() == 2
-    // Critical project sorts before Ok project.
     assert s.snap.projects[active[0]].name == "zeta"
     assert s.filtered_projects(true).len() == 1
 

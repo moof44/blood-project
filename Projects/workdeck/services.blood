@@ -1,0 +1,183 @@
+/// Loading, saving, and default seeding for `services.json`.
+namespace workdeck
+
+pub const SERVICES_FILE: str = "services.json"
+
+pub enum LoadedServices {
+    Fresh(ServicesConfig)
+    Good(ServicesConfig)
+    Corrupt { cfg: ServicesConfig, kept: str }
+}
+
+/// Seeds default service profiles only for projects/scripts that actually exist under `root_dir`.
+pub fn default_services_for_root(root_dir: str) -> ServicesConfig needs { std.sys.Fs } {
+    let list: Vec<ServiceDef> = []
+
+    let apex_dir = std.path.join(root_dir, "apex-compass")
+    if (std.sys.Fs.exists(std.path.join(apex_dir, "tools\\Start-ApexCompass.ps1")) ?? false) {
+        list.push(ServiceDef {
+            id: "apex-compass"
+            name: "Apex Compass"
+            project: "apex-compass"
+            mode: "script_pair"
+            cwd: apex_dir.clone()
+            start_program: "powershell.exe"
+            start_args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools\\Start-ApexCompass.ps1"]
+            stop_program: "powershell.exe"
+            stop_args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools\\Stop-ApexCompass.ps1"]
+            health_ports: [5179, 8180, 9199]
+            open_url: "http://localhost:5179"
+            auto_restart: false
+            oneshot: false
+        })
+    }
+
+    let epi_dir = std.path.join(root_dir, "epicenter-app2")
+    if (std.sys.Fs.exists(std.path.join(epi_dir, "scripts\\run-app.ps1")) ?? false) {
+        list.push(ServiceDef {
+            id: "epicenter-gym"
+            name: "Epicenter Gym App"
+            project: "epicenter-app2"
+            mode: "managed"
+            cwd: epi_dir.clone()
+            start_program: "powershell.exe"
+            start_args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts\\run-app.ps1", "-App", "gym-app", "-DefaultPort", "4200"]
+            health_ports: [4200]
+            open_url: "http://localhost:4200"
+            auto_restart: false
+            oneshot: false
+        })
+        list.push(ServiceDef {
+            id: "epicenter-portal"
+            name: "Epicenter Members Portal"
+            project: "epicenter-app2"
+            mode: "managed"
+            cwd: epi_dir.clone()
+            start_program: "powershell.exe"
+            start_args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts\\run-app.ps1", "-App", "members-portal", "-DefaultPort", "4201"]
+            health_ports: [4201]
+            open_url: "http://localhost:4201"
+            auto_restart: false
+            oneshot: false
+        })
+    }
+
+    let hris_dir = std.path.join(root_dir, "integrated")
+    if (std.sys.Fs.exists(std.path.join(hris_dir, "firebase.hris.json")) ?? false) {
+        list.push(ServiceDef {
+            id: "bizstack-hris"
+            name: "BizStack HRIS Emulators"
+            project: "integrated"
+            mode: "managed"
+            cwd: hris_dir.clone()
+            start_program: "cmd.exe"
+            start_args: ["/c", "npx firebase emulators:start --project demo-integrated-hris-rules --config firebase.hris.json"]
+            health_ports: [8210, 9210, 4210]
+            open_url: "http://localhost:4210"
+            auto_restart: false
+            oneshot: false
+        })
+    }
+
+    let fb_dir = std.path.join(root_dir, "Facebook Management")
+    if (std.sys.Fs.exists(std.path.join(fb_dir, "scripts\\daily_check.py")) ?? false) {
+        list.push(ServiceDef {
+            id: "fb-daily-check"
+            name: "Facebook Daily Check"
+            project: "Facebook Management"
+            mode: "managed"
+            cwd: fb_dir.clone()
+            start_program: "python.exe"
+            start_args: ["-X", "utf8", "scripts\\daily_check.py"]
+            health_ports: []
+            open_url: ""
+            auto_restart: false
+            oneshot: true
+        })
+    }
+
+    let sp_dir = std.path.join(root_dir, "blood\\Projects\\sticky-notes")
+    let sp_exe = std.path.join(sp_dir, "StickyPad.exe")
+    if (std.sys.Fs.exists(sp_exe) ?? false) {
+        list.push(ServiceDef {
+            id: "stickypad"
+            name: "StickyPad"
+            project: "blood"
+            mode: "detached"
+            cwd: sp_dir
+            start_program: sp_exe
+            start_args: []
+            health_ports: []
+            open_url: ""
+            auto_restart: false
+            oneshot: false
+        })
+    }
+
+    ServicesConfig { version: 1, services: move list }
+}
+
+pub fn load_services(dir: str, root_dir: str, now_s: i64) -> LoadedServices needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, SERVICES_FILE)
+    if !(std.sys.Fs.exists(path)?) {
+        return .Fresh(default_services_for_root(root_dir))
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => {
+            let kept = "services.corrupt-${now_s}.json"
+            std.sys.Fs.rename(path, std.path.join(dir, kept))?
+            return .Corrupt { cfg: default_services_for_root(root_dir), kept }
+        }
+        e => fail e
+    }
+    let cfg = std.json.decode<ServicesConfig>(raw) catch {
+        std.json.Bad { .. } => {
+            let kept = "services.corrupt-${now_s}.json"
+            std.sys.Fs.rename(path, std.path.join(dir, kept))?
+            return .Corrupt { cfg: default_services_for_root(root_dir), kept }
+        }
+    }
+    .Good(cfg)
+}
+
+pub fn save_services(dir: str, cfg: ServicesConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_durable(std.path.join(dir, SERVICES_FILE), std.json.encode_pretty(cfg), .Stable)?
+}
+
+pub fn find_service(cfg: ServicesConfig, id: str) -> Option<ServiceDef> {
+    let want = std.text.ascii_lower_str(id)
+    for s in cfg.services {
+        if std.text.ascii_lower_str(s.id) == want { return .Some(s.clone()) }
+    }
+    .None
+}
+
+test "services config round-trip and corrupt recovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("workdeck_svc_")?
+        defer { let _ = try tmp.close() }
+        let dir = tmp.path().clone()
+
+        let fresh = load_services(dir, dir, 1000)?
+        assert fresh is .Fresh(_)
+
+        let cfg = ServicesConfig {
+            version: 1
+            services: [ServiceDef { id: "demo", name: "Demo", mode: "managed", start_program: "powershell.exe" }]
+        }
+        save_services(dir, cfg)?
+        let good = load_services(dir, dir, 1001)?
+        assert good is .Good(_)
+        if good is .Good(c) {
+            assert c.services.len() == 1
+            assert find_service(c, "DEMO") is .Some(_)
+        }
+
+        std.sys.write_text(std.path.join(dir, SERVICES_FILE), "{ bad")?
+        let cor = load_services(dir, dir, 2000)?
+        assert cor is .Corrupt { .. }
+        assert std.sys.Fs.exists(std.path.join(dir, "services.corrupt-2000.json"))?
+    }
+}

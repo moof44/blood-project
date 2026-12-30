@@ -79,6 +79,8 @@ pub enum ViewTab {
     Risks
     AiActivity
     Archive
+    Services
+    PortsBackups
 }
 
 @derive(Eq, std.Json)
@@ -265,4 +267,122 @@ pub fn compute_summary(projects: Vec<Project>) -> Summary {
         s.open_thread_count += p.open_threads.len()
     }
     s
+}
+
+// ---- WorkDeck v2 domain types ----
+
+@derive(Eq, std.Json)
+pub struct LivePort {
+    pub port: u64 = 0
+    pub service: str = ""
+    pub project: str = ""
+    pub source: str = ""
+    pub listening: bool = false
+    pub conflict: bool = false
+    pub owners: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+pub struct PortConflict {
+    pub port: u64 = 0
+    pub owners: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+pub struct PortMapSnapshot {
+    pub checked_at_s: i64 = 0
+    pub ports: Vec<LivePort> = []
+    pub conflicts: Vec<PortConflict> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ServiceState {
+    Stopped
+    Starting
+    Running
+    Stopping
+    Completed
+    Faulted
+}
+
+pub fn ServiceState.label(st: ServiceState) -> str {
+    match st {
+        .Stopped => "STOPPED"
+        .Starting => "STARTING"
+        .Running => "RUNNING"
+        .Stopping => "STOPPING"
+        .Completed => "DONE"
+        .Faulted => "FAULTED"
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct ServiceDef {
+    pub id: str = ""
+    pub name: str = ""
+    pub project: str = ""
+    /// "managed", "script_pair", or "detached"
+    pub mode: str = "managed"
+    pub cwd: str = ""
+    pub start_program: str = ""
+    pub start_args: Vec<str> = []
+    pub stop_program: str = ""
+    pub stop_args: Vec<str> = []
+    pub health_ports: Vec<u64> = []
+    pub open_url: str = ""
+    pub auto_restart: bool = false
+    pub oneshot: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct ServicesConfig {
+    pub version: u64 = 1
+    pub services: Vec<ServiceDef> = []
+}
+
+@derive(Eq, std.Json)
+pub struct ServiceRuntime {
+    pub id: str = ""
+    pub name: str = ""
+    pub project: str = ""
+    pub mode: str = ""
+    pub state: ServiceState = .Stopped
+    pub pid: u32 = 0
+    pub started_s: i64 = 0
+    pub last_exit_code: i32 = 0
+    pub restarts_in_hour: u64 = 0
+    pub ports_up: u64 = 0
+    pub ports_total: u64 = 0
+    pub open_url: str = ""
+    pub log_path: str = ""
+    pub last_error: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct BackupTarget {
+    pub id: str = ""
+    pub name: str = ""
+    pub source_dir: str = ""
+    pub every_s: i64 = 3600
+    pub keep: u64 = 8
+    pub enabled: bool = true
+}
+
+@derive(Eq, std.Json)
+pub struct BackupsConfig {
+    pub version: u64 = 1
+    pub dest_dir: str = ""
+    pub targets: Vec<BackupTarget> = []
+}
+
+@derive(Eq, std.Json)
+pub struct BackupResult {
+    pub id: str = ""
+    pub name: str = ""
+    pub ok: bool = true
+    pub files_copied: u64 = 0
+    pub backup_path: str = ""
+    pub kept_count: u64 = 0
+    pub ran_at_s: i64 = 0
+    pub error: str = ""
 }

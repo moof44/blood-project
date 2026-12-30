@@ -1,9 +1,11 @@
-/// Entry point for WorkDeck v1: single-instance lock, `WorkDeck.exe ai ...` JSON CLI,
-/// incremental non-blocking workspace scanning, and desktop UI runner.
+/// Entry point for WorkDeck v2: single-instance lock, `WorkDeck.exe ai ...` JSON CLI + live inbox,
+/// incremental project scanning, live localhost port probing, Job-Object service supervision,
+/// rotating local backups, and desktop UI runner.
 namespace workdeck
 
 priv const LOCK: str = "app.lock"
 priv const SHOW: str = "show-main"
+priv const INBOX: str = "inbox"
 
 priv fn data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("WORKDECK_DIR") is .Some(d) && !d.is_empty() { return d.clone() }
@@ -30,7 +32,164 @@ priv fn emit_json(json: str, out_file: str) needs { std.sys.Fs, std.sys.Stdio } 
     let _ = try std.sys.Stdio.write_out("$json\n")
 }
 
-priv fn run_ai_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, Registry } {
+priv fn record_backup_result(mut results: Vec<BackupResult>, move res: BackupResult) {
+    for i in 0..results.len() {
+        if results[i].id == res.id {
+            results[i] = move res
+            return
+        }
+    }
+    results.push(move res)
+}
+
+priv fn run_backups_for(cfg: BackupsConfig, target_id: str, now_s: i64, local_s: i64) -> Vec<BackupResult> needs { std.sys.Fs } {
+    let out: Vec<BackupResult> = []
+    for t in cfg.targets {
+        if !target_id.is_empty() {
+            if std.text.ascii_lower_str(t.id) != std.text.ascii_lower_str(target_id) { continue }
+        } else if !t.enabled {
+            continue
+        }
+        out.push(run_backup(t, cfg.dest_dir, now_s, local_s))
+    }
+    out
+}
+
+/// Applies a live-inbox AI request inside the running WorkDeck GUI/tray process.
+priv fn apply_live_ai(req: AiRequest, mut s: State, mut sup: Supervisor, dir: str) -> AiResponse needs { std.sys.Fs, std.sys.Process, std.sys.Net, Shell32 } {
+    if req.op == "ports" {
+        let pm = collect_configured_ports(s.snap, s.svcs_cfg)
+        probe_port_map(mut pm, s.now_s)
+        s.port_map = pm.clone()
+        return AiResponse { ok: true, root_dir: s.snap.root_dir.clone(), scanned_at_s: s.now_s, ports: pm.ports, conflicts: pm.conflicts }
+    }
+    if req.op == "services" {
+        let pm = collect_configured_ports(s.snap, s.svcs_cfg)
+        probe_port_map(mut pm, s.now_s)
+        s.port_map = pm.clone()
+        let rts = sup.snapshot_runtimes(s.svcs_cfg, pm, dir, s.now_s)
+        s.runtimes = rts.clone()
+        return AiResponse { ok: true, root_dir: s.snap.root_dir.clone(), scanned_at_s: s.now_s, services: rts }
+    }
+    if req.op == "start" {
+        let .Some(def) = find_service(s.svcs_cfg, req.id) else {
+            return AiResponse { ok: false, error: "Service not found: ${req.id}" }
+        }
+        return match sup.start(def, dir, s.now_s) {
+            .Ok(msg) => {
+                s.status = msg.clone()
+                s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, s.now_s)
+                AiResponse { ok: true, message: msg, services: s.runtimes.clone() }
+            }
+            .Err(e) => AiResponse { ok: false, error: e }
+        }
+    }
+    if req.op == "stop" {
+        let .Some(def) = find_service(s.svcs_cfg, req.id) else {
+            return AiResponse { ok: false, error: "Service not found: ${req.id}" }
+        }
+        return match sup.stop(def, dir) {
+            .Ok(msg) => {
+                s.status = msg.clone()
+                s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, s.now_s)
+                AiResponse { ok: true, message: msg, services: s.runtimes.clone() }
+            }
+            .Err(e) => AiResponse { ok: false, error: e }
+        }
+    }
+    if req.op == "restart" {
+        let .Some(def) = find_service(s.svcs_cfg, req.id) else {
+            return AiResponse { ok: false, error: "Service not found: ${req.id}" }
+        }
+        let _ = sup.stop(def.clone(), dir)
+        return match sup.start(def, dir, s.now_s) {
+            .Ok(msg) => {
+                s.status = msg.clone()
+                s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, s.now_s)
+                AiResponse { ok: true, message: msg, services: s.runtimes.clone() }
+            }
+            .Err(e) => AiResponse { ok: false, error: e }
+        }
+    }
+    if req.op == "backup" {
+        let res = run_backups_for(s.backups_cfg, req.id, s.now_s, s.local_s)
+        if !req.id.is_empty() && res.is_empty() {
+            return AiResponse { ok: false, error: "Backup target not found: ${req.id}" }
+        }
+        let all_ok = true
+        for r in res {
+            if !r.ok { all_ok = false }
+            record_backup_result(mut s.backup_results, r.clone())
+        }
+        return AiResponse { ok: all_ok, backups: res }
+    }
+    AiResponse { ok: false, error: "Unsupported inbox op: ${req.op}" }
+}
+
+priv fn process_inbox(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut sup: Supervisor, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Net, Shell32 } {
+    let box = std.path.join(dir, INBOX)
+    if !(std.sys.Fs.exists(box) ?? false) { return }
+    let entries = std.sys.Fs.list(box) catch { std.sys.IoError { .. } => return }
+    let any = false
+    for e in entries {
+        if !(e.kind is .File) || !e.name.ends_with(".req.json") { continue }
+        let req_path = std.path.join(box, e.name)
+        let stem = e.name[0..e.name.len() - 9].clone()
+        let res_path = std.path.join(box, "${stem}.res.json")
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(req_path)?) } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => .None }
+        let _ = try std.sys.Fs.remove(req_path)
+        let res = match raw_opt {
+            .Some(raw) => {
+                let dec: Option<AiRequest> = try { .Some(std.json.decode<AiRequest>(raw)?) } catch { std.json.Bad { .. } => .None }
+                match dec {
+                    .Some(req) => apply_live_ai(req, mut s, mut sup, dir)
+                    .None => AiResponse { ok: false, error: "Invalid inbox request JSON" }
+                }
+            }
+            .None => AiResponse { ok: false, error: "Unreadable inbox request" }
+        }
+        let _ = try std.sys.Fs.write_durable(res_path, std.json.encode_pretty(res), .Stable)
+        any = true
+    }
+    if any {
+        r.invalidate(.Main)
+        r.wake_now()
+    }
+}
+
+priv fn send_via_inbox(dir: str, req: AiRequest, out_file: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let box = std.path.join(dir, INBOX)
+    let box_ok = try { std.sys.Fs.make_dir_all(box)?; true } catch { std.sys.IoError { .. } => false }
+    if !box_ok {
+        emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Cannot create inbox folder" }), out_file)
+        return 1
+    }
+    let tag = "${std.time.wall_ns()}"
+    let req_path = std.path.join(box, "${tag}.req.json")
+    let res_path = std.path.join(box, "${tag}.res.json")
+    let wrote = try { std.sys.Fs.write_durable(req_path, std.json.encode_pretty(req), .Stable)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Could not write inbox request" }), out_file)
+        return 1
+    }
+    for _i in 0..100u64 {
+        if (std.sys.Fs.exists(res_path) ?? false) {
+            let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(res_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            let _ = try std.sys.Fs.remove(res_path)
+            if raw_opt is .Some(raw) && !raw.is_empty() {
+                emit_json(raw, out_file)
+                let ok = try { std.json.decode<AiResponse>(raw)?.ok } catch { std.json.Bad { .. } => false }
+                return if ok { 0 } else { 1 }
+            }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    let _ = try std.sys.Fs.remove(req_path)
+    emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Timed out waiting for running WorkDeck" }), out_file)
+    1
+}
+
+priv fn run_ai_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, Registry, Shell32 } {
     let parsed = parse_ai_args(args)
     if !parsed.error.is_empty() {
         emit_json(std.json.encode_pretty(AiResponse { ok: false, error: parsed.error }), parsed.req.out_file)
@@ -55,6 +214,30 @@ priv fn run_ai_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.
 
     let dir = data_dir()
     let now_s = wall_s()
+    let local_s = now_s + offset_s(now_s)
+
+    if parsed.req.op == "logs" {
+        let lines = tail_log(dir, parsed.req.id, parsed.req.lines)
+        emit_json(std.json.encode_pretty(AiResponse { ok: true, log_lines: lines }), parsed.req.out_file)
+        return 0
+    }
+
+    // If GUI is running and this is a live v2 op, route through `inbox/`.
+    if is_live_inbox_op(parsed.req.op) {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let lock = std.sys.Fs.open(std.path.join(dir, LOCK), .ReadWriteCreate) catch {
+            std.sys.IoError { .. } => {
+                emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Cannot open lock file" }), parsed.req.out_file)
+                return 1
+            }
+        }
+        let mine = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try std.sys.Fs.close(move lock)
+        if !mine {
+            return send_via_inbox(dir, parsed.req, parsed.req.out_file)
+        }
+    }
+
     let cfg = match load_config(dir, now_s) catch {
         std.sys.IoError { .. } => {
             emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Cannot access data dir $dir" }), parsed.req.out_file)
@@ -67,6 +250,47 @@ priv fn run_ai_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.
     }
     let root = effective_root(cfg)
 
+    let svcs_cfg = match load_services(dir, root, now_s) catch { std.sys.IoError { .. } => LoadedServices.Fresh(ServicesConfig {}) } {
+        .Fresh(c) => c
+        .Good(c) => c
+        .Corrupt { cfg: c, .. } => c
+    }
+
+    if parsed.req.op == "backup" {
+        let bcfg = match load_backups(dir, root, now_s) catch { std.sys.IoError { .. } => LoadedBackups.Fresh(BackupsConfig {}) } {
+            .Fresh(c) => c
+            .Good(c) => c
+            .Corrupt { cfg: c, .. } => c
+        }
+        let res = run_backups_for(bcfg, parsed.req.id, now_s, local_s)
+        if !parsed.req.id.is_empty() && res.is_empty() {
+            emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Backup target not found: ${parsed.req.id}" }), parsed.req.out_file)
+            return 1
+        }
+        let all_ok = true
+        for r in res { if !r.ok { all_ok = false } }
+        emit_json(std.json.encode_pretty(AiResponse { ok: all_ok, backups: res }), parsed.req.out_file)
+        return if all_ok { 0 } else { 1 }
+    }
+
+    if parsed.req.op == "start" || parsed.req.op == "stop" || parsed.req.op == "restart" {
+        let .Some(def) = find_service(svcs_cfg, parsed.req.id) else {
+            emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "Service not found: ${parsed.req.id}" }), parsed.req.out_file)
+            return 1
+        }
+        if def.mode == "managed" {
+            emit_json(std.json.encode_pretty(AiResponse { ok: false, error: "WorkDeck GUI must be running to supervise managed service '${def.id}'." }), parsed.req.out_file)
+            return 1
+        }
+        let sup = Supervisor.new()
+        defer sup.close()
+        let out_res = if parsed.req.op == "stop" { sup.stop(def, dir) } else { sup.start(def, dir, now_s) }
+        return match out_res {
+            .Ok(m) => { emit_json(std.json.encode_pretty(AiResponse { ok: true, message: m }), parsed.req.out_file); 0 }
+            .Err(e) => { emit_json(std.json.encode_pretty(AiResponse { ok: false, error: e }), parsed.req.out_file); 1 }
+        }
+    }
+
     let snap_opt: Option<Snapshot> = if !parsed.req.fresh { load_snapshot(dir) } else { .None }
     let use_cached = match snap_opt {
         .Some(sn) => sn.root_dir == root && now_s >= sn.scanned_at_s && (now_s - sn.scanned_at_s) <= 60
@@ -74,17 +298,30 @@ priv fn run_ai_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.
     }
     let snap = if use_cached {
         match snap_opt {
-            .Some(sn) => {
-                let s = sn
-                apply_snoozes(cfg, mut s)
-                s
-            }
+            .Some(sn) => { let s = sn; apply_snoozes(cfg, mut s); s }
             .None => scan_workspace(root, cfg, now_s)
         }
     } else {
         let s = scan_workspace(root, cfg, now_s)
         let _ = try save_snapshot(dir, s)
         s
+    }
+
+    if parsed.req.op == "ports" {
+        let pm = collect_configured_ports(snap, svcs_cfg)
+        probe_port_map(mut pm, now_s)
+        emit_json(std.json.encode_pretty(AiResponse { ok: true, root_dir: root, scanned_at_s: now_s, ports: pm.ports, conflicts: pm.conflicts }), parsed.req.out_file)
+        return 0
+    }
+
+    if parsed.req.op == "services" {
+        let pm = collect_configured_ports(snap, svcs_cfg)
+        probe_port_map(mut pm, now_s)
+        let sup = Supervisor.new()
+        defer sup.close()
+        let rts = sup.snapshot_runtimes(svcs_cfg, pm, dir, now_s)
+        emit_json(std.json.encode_pretty(AiResponse { ok: true, root_dir: root, scanned_at_s: now_s, services: rts }), parsed.req.out_file)
+        return 0
     }
 
     let res = execute_ai_snapshot(parsed.req, snap)
@@ -107,7 +344,7 @@ priv fn sync_window_pos(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui
     }
 }
 
-priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut scan: ScanJob, root: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, Registry, Shell32 } {
+priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut scan: ScanJob, mut probe: PortProbeJob, mut sup: Supervisor, root: str, dir: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, Registry, Shell32 } {
     let jobs = std.mem.replace(mut s.jobs, [])
     for job in jobs {
         match job {
@@ -117,6 +354,11 @@ priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut scan: ScanJob
                 s.scan_done = 0
                 s.scan_total = scan.queue.len()
                 s.scan_label = if !scan.queue.is_empty() { scan.queue[0].clone() } else { "" }
+                r.invalidate(.Main)
+            }
+            .RefreshPorts => {
+                probe = PortProbeJob.start(s.snap, s.svcs_cfg, wall_s())
+                s.probing_ports = probe.active
                 r.invalidate(.Main)
             }
             .FocusSearch => {
@@ -141,6 +383,10 @@ priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut scan: ScanJob
                 s.status = if shell_open(path) { "Opened file." } else { "Could not open file." }
                 r.invalidate(.Main)
             }
+            .OpenUrl(url) => {
+                s.status = if shell_open(url) { "Opened URL." } else { "Could not open URL." }
+                r.invalidate(.Main)
+            }
             .CopyPrompt { project, text } => {
                 let done = false
                 let _ = r.with_window(.Main) { mut w => done = w.clipboard_write(text) }
@@ -150,6 +396,45 @@ priv fn run_jobs(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut scan: ScanJob
             .Startup(on) => {
                 s.status = if set_startup(on) { "" } else { "Windows did not accept the startup change." }
                 s.startup = startup_state()
+                r.invalidate(.Main)
+            }
+            .StartService(id) => {
+                if find_service(s.svcs_cfg, id) is .Some(def) {
+                    s.status = match sup.start(def, dir, s.now_s) { .Ok(m) => m, .Err(e) => e }
+                    s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, s.now_s)
+                    s.svc_log = tail_log(dir, id, 60)
+                    r.invalidate(.Main)
+                }
+            }
+            .StopService(id) => {
+                if find_service(s.svcs_cfg, id) is .Some(def) {
+                    s.status = match sup.stop(def, dir) { .Ok(m) => m, .Err(e) => e }
+                    s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, s.now_s)
+                    r.invalidate(.Main)
+                }
+            }
+            .RestartService(id) => {
+                if find_service(s.svcs_cfg, id) is .Some(def) {
+                    let _ = sup.stop(def.clone(), dir)
+                    s.status = match sup.start(def, dir, s.now_s) { .Ok(m) => m, .Err(e) => e }
+                    s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, s.now_s)
+                    s.svc_log = tail_log(dir, id, 60)
+                    r.invalidate(.Main)
+                }
+            }
+            .LoadLog(id) => {
+                s.svc_log = tail_log(dir, id, 60)
+                r.invalidate(.Main)
+            }
+            .RunBackup(id) => {
+                let res = run_backups_for(s.backups_cfg, id, s.now_s, s.local_s)
+                let ok_n: u64 = 0
+                let fail_n: u64 = 0
+                for b in res {
+                    if b.ok { ok_n += 1 } else { fail_n += 1 }
+                    record_backup_result(mut s.backup_results, b.clone())
+                }
+                s.status = if fail_n == 0 { "Backup complete ($ok_n target(s))." } else { "Backup finished with $fail_n failure(s)." }
                 r.invalidate(.Main)
             }
         }
@@ -168,7 +453,6 @@ pub fn main() -> u8 {
         let ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
         if !ready { std.sys.Stdio.eprintln("WorkDeck: cannot create $dir"); return 1 }
 
-        // Single running copy per data directory.
         let show = std.path.join(dir, SHOW)
         let lock = std.sys.Fs.open(std.path.join(dir, LOCK), .ReadWriteCreate) catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("WorkDeck: cannot open lock file"); return 1 }
@@ -194,6 +478,17 @@ pub fn main() -> u8 {
             }
         }
         let root = effective_root(cfg)
+        let svcs_cfg = match load_services(dir, root, now_s) catch { std.sys.IoError { .. } => LoadedServices.Fresh(ServicesConfig {}) } {
+            .Fresh(c) => { let _ = try save_services(dir, c); c }
+            .Good(c) => c
+            .Corrupt { cfg: c, .. } => c
+        }
+        let backups_cfg = match load_backups(dir, root, now_s) catch { std.sys.IoError { .. } => LoadedBackups.Fresh(BackupsConfig {}) } {
+            .Fresh(c) => { let _ = try save_backups(dir, c); c }
+            .Good(c) => c
+            .Corrupt { cfg: c, .. } => c
+        }
+
         let cached = load_snapshot(dir)
         let init_snap = match cached {
             .Some(sn) => if sn.root_dir == root { sn } else { Snapshot { root_dir: root.clone() } }
@@ -202,16 +497,24 @@ pub fn main() -> u8 {
         apply_snoozes(cfg, mut init_snap)
 
         let s = State.start(move cfg, move init_snap, now_s)
+        s.svcs_cfg = svcs_cfg
+        s.backups_cfg = backups_cfg
+        if !s.svcs_cfg.services.is_empty() { s.selected_svc = s.svcs_cfg.services[0].id.clone() }
         s.local_s = now_s + offset_s(now_s)
         s.startup = startup_state()
         if !warn.is_empty() { s.status = warn }
 
-        // Start an incremental background scan immediately on launch.
         let scan = ScanJob.start(root, now_s)
         s.scanning = scan.active
         s.scan_done = 0
         s.scan_total = scan.queue.len()
         s.scan_label = if !scan.queue.is_empty() { scan.queue[0].clone() } else { "" }
+
+        let sup = Supervisor.new()
+        defer sup.close()
+        let probe = PortProbeJob.start(s.snap, s.svcs_cfg, now_s)
+        s.probing_ports = probe.active
+        s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, now_s)
 
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
@@ -221,11 +524,14 @@ pub fn main() -> u8 {
         defer tray.close()
 
         let saved_s: i64 = 0
+        let last_port_auto_s: i64 = now_s
+        let last_backup_check_s: i64 = now_s
+
         while r.next(mut s, shell, draw, update) {
             s.now_s = wall_s()
             s.local_s = s.now_s + offset_s(s.now_s)
 
-            // Incremental scan: 1 project per tick so the UI stays smooth.
+            // 1. Incremental workspace scan (1 project/tick).
             if scan.active {
                 s.scan_label = if scan.index < scan.queue.len() { scan.queue[scan.index].clone() } else { "" }
                 let finished = scan.step(s.cfg)
@@ -243,13 +549,69 @@ pub fn main() -> u8 {
                         }
                     }
                     if s.status.starts_with("Scanning ") { s.status = "" }
+                    probe = PortProbeJob.start(s.snap, s.svcs_cfg, s.now_s)
+                    s.probing_ports = probe.active
                 }
                 r.invalidate(.Main)
             }
 
-            // Tray visibility when minimize-to-tray is on or window is hidden.
-            if s.cfg.minimize_to_tray || !s.main_open {
-                let tip = "WorkDeck: ${s.snap.summary.active} active, ${s.snap.summary.waiting_count} waiting"
+            // 2. Incremental live port probing (1 port/tick).
+            if probe.active {
+                let done_p = probe.step()
+                if done_p {
+                    let done_job = std.mem.replace(mut probe, PortProbeJob {})
+                    s.port_map = done_job.map
+                    s.probing_ports = false
+                    s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, s.now_s)
+                    last_port_auto_s = s.now_s
+                    r.invalidate(.Main)
+                }
+            } else if (s.tab is .Services | .PortsBackups) && (s.now_s - last_port_auto_s >= 10) {
+                probe = PortProbeJob.start(s.snap, s.svcs_cfg, s.now_s)
+                s.probing_ports = probe.active
+                last_port_auto_s = s.now_s
+            }
+
+            // 3. Supervisor tick (non-blocking log drain + crash recovery + tray alerts).
+            let alerts = sup.tick(s.svcs_cfg, dir, s.now_s)
+            if !alerts.is_empty() {
+                let _ = tray.show("WorkDeck: service alert")
+                play_alert_sound()
+                for a in alerts { let _ = tray.notify(a.title, a.body) }
+                s.runtimes = sup.snapshot_runtimes(s.svcs_cfg, s.port_map, dir, s.now_s)
+                if !s.selected_svc.is_empty() { s.svc_log = tail_log(dir, s.selected_svc, 60) }
+                r.invalidate(.Main)
+            } else if s.tab is .Services && !s.selected_svc.is_empty() {
+                let next_log = tail_log(dir, s.selected_svc, 60)
+                if next_log != s.svc_log {
+                    s.svc_log = move next_log
+                    r.invalidate(.Main)
+                }
+            }
+
+            // 4. Scheduled local backups (checked every 60s).
+            if s.now_s - last_backup_check_s >= 60 {
+                last_backup_check_s = s.now_s
+                for t in s.backups_cfg.targets {
+                    if !t.enabled || t.every_s <= 0 { continue }
+                    let last_s: i64 = 0
+                    for br in s.backup_results { if br.id == t.id { last_s = br.ran_at_s } }
+                    if last_s == 0 || (s.now_s - last_s >= t.every_s) {
+                        let bres = run_backup(t, s.backups_cfg.dest_dir, s.now_s, s.local_s)
+                        if !bres.ok {
+                            let _ = tray.show("WorkDeck: backup failed")
+                            let _ = tray.notify("Backup failed: ${bres.name}", bres.error)
+                        }
+                        record_backup_result(mut s.backup_results, move bres)
+                        r.invalidate(.Main)
+                    }
+                }
+            }
+
+            // 5. Tray icon visibility & click restore.
+            let need_tray = s.cfg.minimize_to_tray || !s.main_open || s.running_service_count() > 0
+            if need_tray {
+                let tip = "WorkDeck: ${s.snap.summary.active} active · ${s.running_service_count()} running"
                 let _ = tray.show(tip)
                 if !(tray.clicked() is .None) {
                     s.main_open = true
@@ -266,7 +628,8 @@ pub fn main() -> u8 {
             }
 
             sync_window_pos(mut r, mut s)
-            run_jobs(mut r, mut s, mut scan, root)
+            run_jobs(mut r, mut s, mut scan, mut probe, mut sup, root, dir)
+            process_inbox(mut r, mut s, mut sup, dir)
 
             if s.cfg_dirty && s.now_s != saved_s {
                 if (try { save_config(dir, s.cfg)?; true } catch { std.sys.IoError { .. } => false }) {

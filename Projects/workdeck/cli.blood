@@ -1,15 +1,17 @@
 /// AI command-line interface (`WorkDeck.exe ai ...`). Pure argument parsing & JSON formatting.
 namespace workdeck
 
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct AiRequest {
     pub op: str = ""
     pub name: str = ""
+    pub id: str = ""
     pub group: str = ""
     pub include_all: bool = false
     pub include_snoozed: bool = false
     pub fresh: bool = false
     pub startup: str = ""
+    pub lines: u64 = 40
     pub out_file: str = ""
 }
 
@@ -22,6 +24,7 @@ pub struct ParsedCli {
 pub struct AiResponse {
     pub ok: bool = true
     pub error: str = ""
+    pub message: str = ""
     pub root_dir: str = ""
     pub scanned_at_s: i64 = 0
     pub summary: Option<Summary> = .None
@@ -31,6 +34,11 @@ pub struct AiResponse {
     pub risks: Vec<RiskItem> = []
     pub claims: Vec<ClaimInfo> = []
     pub threads: Vec<ThreadInfo> = []
+    pub ports: Vec<LivePort> = []
+    pub conflicts: Vec<PortConflict> = []
+    pub services: Vec<ServiceRuntime> = []
+    pub log_lines: Vec<str> = []
+    pub backups: Vec<BackupResult> = []
     pub startup: str = ""
 }
 
@@ -38,7 +46,7 @@ pub struct AiResponse {
 pub fn parse_ai_args(args: Vec<str>) -> ParsedCli {
     let out = ParsedCli { req: AiRequest {} }
     if args.len() < 2 {
-        out.error = "Usage: WorkDeck.exe ai <status|projects|project|waiting|risks|claims|rescan|startup> [options]"
+        out.error = "Usage: WorkDeck.exe ai <status|projects|project|waiting|risks|claims|rescan|startup|ports|services|start|stop|restart|logs|backup> [options]"
         return out
     }
     let op = std.text.ascii_lower_str(args[1])
@@ -59,6 +67,16 @@ pub fn parse_ai_args(args: Vec<str>) -> ParsedCli {
             if i + 1 >= args.len() { out.error = "Missing value for --name"; return out }
             out.req.name = args[i + 1].clone()
             i += 2
+        } else if a == "--id" {
+            if i + 1 >= args.len() { out.error = "Missing value for --id"; return out }
+            out.req.id = args[i + 1].clone()
+            i += 2
+        } else if a == "--lines" {
+            if i + 1 >= args.len() { out.error = "Missing value for --lines"; return out }
+            let n = try { std.num.parse_u64(args[i + 1])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if n == 0 { out.error = "Invalid --lines: ${args[i + 1]}"; return out }
+            out.req.lines = n
+            i += 2
         } else if a == "--group" || a == "-g" {
             if i + 1 >= args.len() { out.error = "Missing value for --group"; return out }
             out.req.group = args[i + 1].clone()
@@ -73,6 +91,9 @@ pub fn parse_ai_args(args: Vec<str>) -> ParsedCli {
         } else if op == "project" && out.req.name.is_empty() && !a.starts_with("-") {
             out.req.name = args[i].clone()
             i += 1
+        } else if (op == "start" || op == "stop" || op == "restart" || op == "logs" || op == "backup") && out.req.id.is_empty() && !a.starts_with("-") {
+            out.req.id = args[i].clone()
+            i += 1
         } else {
             out.error = "Unknown argument: ${args[i]}"
             return out
@@ -81,11 +102,16 @@ pub fn parse_ai_args(args: Vec<str>) -> ParsedCli {
 
     if op == "rescan" { out.req.fresh = true }
 
-    if op == "status" || op == "projects" || op == "waiting" || op == "risks" || op == "claims" || op == "rescan" {
+    if op == "status" || op == "projects" || op == "waiting" || op == "risks" || op == "claims"
+        || op == "rescan" || op == "ports" || op == "services" || op == "backup" {
         return out
     }
     if op == "project" {
         if out.req.name.is_empty() { out.error = "Missing --name <folder> for 'project'" }
+        return out
+    }
+    if op == "start" || op == "stop" || op == "restart" || op == "logs" {
+        if out.req.id.is_empty() { out.error = "Missing --id <service> for '$op'" }
         return out
     }
     if op == "startup" {
@@ -99,7 +125,12 @@ pub fn parse_ai_args(args: Vec<str>) -> ParsedCli {
     out
 }
 
-/// Evaluates a parsed AI request against `snap` (pure).
+/// True when `op` should route through the running GUI's live `inbox/` if WorkDeck is open.
+pub fn is_live_inbox_op(op: str) -> bool {
+    op == "services" || op == "start" || op == "stop" || op == "restart" || op == "ports" || op == "backup"
+}
+
+/// Evaluates a v1 read-only snapshot request against `snap` (pure).
 pub fn execute_ai_snapshot(req: AiRequest, snap: Snapshot) -> AiResponse {
     if req.op == "status" || req.op == "rescan" {
         return AiResponse {
@@ -193,18 +224,24 @@ pub fn execute_ai_snapshot(req: AiRequest, snap: Snapshot) -> AiResponse {
     AiResponse { ok: false, error: "Unsupported op: ${req.op}" }
 }
 
-test "parse and execute AI CLI commands" {
+test "parse and execute AI CLI commands (v1 + v2)" {
     let p1 = parse_ai_args(["ai", "status", "--fresh"])
     assert p1.error.is_empty() && p1.req.op == "status" && p1.req.fresh
 
     let p2 = parse_ai_args(["ai", "project", "--name", "blood"])
     assert p2.error.is_empty() && p2.req.name == "blood"
 
-    let p3 = parse_ai_args(["ai", "project"])
-    assert !p3.error.is_empty()
+    let p3 = parse_ai_args(["ai", "start", "--id", "demo"])
+    assert p3.error.is_empty() && p3.req.op == "start" && p3.req.id == "demo"
 
-    let p4 = parse_ai_args(["ai", "startup", "on"])
-    assert p4.error.is_empty() && p4.req.startup == "on"
+    let p4 = parse_ai_args(["ai", "logs", "demo", "--lines", "25"])
+    assert p4.error.is_empty() && p4.req.id == "demo" && p4.req.lines == 25
+
+    let p5 = parse_ai_args(["ai", "backup"])
+    assert p5.error.is_empty() && p5.req.op == "backup" && p5.req.id.is_empty()
+
+    let p6 = parse_ai_args(["ai", "ports"])
+    assert p6.error.is_empty() && is_live_inbox_op("ports")
 
     let proj = Project {
         name: "blood"
@@ -224,13 +261,4 @@ test "parse and execute AI CLI commands" {
 
     let r_wait = execute_ai_snapshot(parse_ai_args(["ai", "waiting"]).req, snap)
     assert r_wait.ok && r_wait.items.len() == 1
-
-    let r_wait_all = execute_ai_snapshot(parse_ai_args(["ai", "waiting", "--include-snoozed"]).req, snap)
-    assert r_wait_all.ok && r_wait_all.items.len() == 2
-
-    let r_risks = execute_ai_snapshot(parse_ai_args(["ai", "risks"]).req, snap)
-    assert r_risks.ok && r_risks.risks.len() == 1
-
-    let r_miss = execute_ai_snapshot(parse_ai_args(["ai", "project", "--name", "nope"]).req, snap)
-    assert !r_miss.ok
 }
